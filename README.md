@@ -23,8 +23,10 @@ codebase.
 - An optional Claude Code context view reads recent local session usage without
   scanning entire histories.
 - Native integrations are available for Omarchy, GNOME Shell, KDE Plasma 6,
-  and a macOS/Windows system-tray popover (`ai-usagebar-tray`). An experimental
-  GTK tray frontend for Linux Mint is in [`linux-mint/`](linux-mint/README.md).
+  and a macOS/Windows system-tray popover (`ai-usagebar-tray`, opt-in on Linux,
+  see [Linux tray](#linux-tray-opt-in)). An experimental
+  GTK tray frontend for Linux Mint is in [`linux-mint/`](linux-mint/README.md), and
+  an XFCE panel frontend (Generic Monitor) is in [`xfce/`](xfce/README.md).
 - One bar item can cycle through enabled providers. `[ui] primary` controls the
   initial provider in both the widget and TUI.
 - Atomic caches and file locking prevent duplicate requests from multi-monitor
@@ -41,7 +43,8 @@ codebase.
 - A vendor that answers HTTP 429 is left alone for five minutes: the last good
   snapshot keeps showing marked as stale, or the entry reads "rate limited; next attempt in 4m"
   and no request is made until then (every vendor on the shared cache; Nous
-  Research has its own path).
+  Research has its own path). Droid, Grok Bot and Model Studio keep this wait
+  when a cached reading belongs to a previous login and cannot be reused.
 - `--pretty`, `--watch N`, and `make smoke` help with local testing and API
   response changes.
 
@@ -200,12 +203,18 @@ The `-bin` variant downloads the same x86_64 ELF that CI built and tested. The s
 
 ### Other Linux / macOS (crates.io)
 
+Install the CLI and TUI in `~/.cargo/bin/` with either command.
+
 ```bash
-cargo install ai-usagebar                # compile from source (needs rustup)
-cargo binstall ai-usagebar               # download prebuilt binary (needs cargo-binstall, no rustup)
+cargo install ai-usagebar --bin ai-usagebar --bin ai-usagebar-tui
+cargo binstall ai-usagebar --bin ai-usagebar --bin ai-usagebar-tui
 ```
 
-`cargo binstall` fetches the same x86_64 / aarch64 Linux tarball the AUR `-bin` package uses. Both install `ai-usagebar` + `ai-usagebar-tui` to `~/.cargo/bin/`.
+Source installation needs a Rust toolchain. With `cargo-binstall` installed,
+the second command downloads the prebuilt archive for your OS and
+architecture. Select both binaries explicitly because the Linux archive
+contains only the CLI and TUI. For the bundled macOS menu bar app, see the
+[macOS installation guide](macos/INSTALL.md).
 
 ### From source
 
@@ -242,7 +251,7 @@ standalone ZIP installs.
 
 ![Windows tray popover dashboard — provider cards for Claude, Codex, Cursor, SuperGrok, Antigravity and Grok Bot with capsule meters, "used / Resets in" lines under each bar, pace notes such as "Limit in 1d 9h" and "~92% left at reset", an Antigravity card showing its sign-in error, and the footer with the AI Usage version, a "Next update in" countdown and the Options menu](screenshots/windows-tray-dashboard.png)
 
-Build with a standard Rust toolchain plus **Node.js 20+** (the tray WebView is
+Build with a standard Rust toolchain plus **Node.js 20.19+ or 22.12+** (the tray WebView is
 a Vite app; `build.rs` runs `npm run build` on Windows). WebView2 Evergreen
 ships with Windows 11 and recent Windows 10:
 
@@ -267,9 +276,11 @@ and an update mode
 (Automatic / Notify me / Off) that installs new releases from GitHub after
 verifying their `.sha256`; all three live in the `[tray]` section of
 `config.toml` (`shortcut`, `refresh_minutes` = 1, 5, 10, 15, 30 or 60; default 5;
-`updates`). See [windows/README.md](windows/README.md).
+`updates`). **Settings → Appearance → Popover Width** optionally sets the
+popover's width (`[tray] width`, in logical points); left unset, each style
+keeps its own. See [windows/README.md](windows/README.md).
 
-![Windows tray icon in the notification area — a bar-chart-in-circle mark beside the overflow chevron](screenshots/windows-tray-icon.png)
+![Windows tray icon in the notification area, beside the overflow chevron (this screenshot predates the gauge icon)](screenshots/windows-tray-icon.png)
 
 Credentials are read from the Windows user profile rather than `$HOME`:
 `%USERPROFILE%\.claude\.credentials.json` (Anthropic) and
@@ -293,7 +304,7 @@ Keychain entry is checked only after the env var and any inline key miss.
 | GitHub Copilot | GitHub CLI OAuth | Run `gh auth login --web`, then choose GitHub Copilot as the primary provider in Settings. ai-usagebar gets the token only with `gh auth token`; `GITHUB_COPILOT_TOKEN` is an optional explicit override. |
 | Z.AI | API key (`ZAI_API_KEY` env or `[zai] api_key` in config) | Set either. |
 | OpenRouter | API key (`OPENROUTER_API_KEY` env or `[openrouter] api_key` in config) | Set either. Multiple keys: one `[[openrouter.accounts]]` entry each. |
-| DeepSeek | API key (`DEEPSEEK_API_KEY` or config) | Set either and opt in. |
+| DeepSeek | API key (`DEEPSEEK_API_KEY` or config) | Set either and opt in. Set `[deepseek] currency = "CNY"` or `"USD"` to choose the balance currency; `DEEPSEEK_CURRENCY` is the fallback when config omits it. Otherwise USD is preferred when available. |
 | DeepInfra | API key (`DEEPINFRA_API_KEY` or config) | Set either and opt in. Reports prepaid balance and current-month spend. |
 | Kimi | Existing Kimi Code CLI login **or** API key (`KIMI_API_KEY` or config) | Opt in, then either log in with `kimi` (nothing to paste) or set an API key, which wins when present. A Kimi For Coding subscription can issue one at kimi.com/code/console. |
 | Kilo | API key (`KILO_API_KEY` env or `[kilo] api_key` in config) | Set either. Opt-in. For a team balance, also set `[kilo] organization_id`; omit it for the personal balance. |
@@ -306,7 +317,7 @@ Keychain entry is checked only after the env var and any inline key miss.
 | SuperGrok | Existing `grok login` (its `auth.json` key, or its ACP extension) | Opt in, install the official Grok CLI, and run `grok login`. This reports the consumer subscription pool — included usage, reset, per-product slices, and additional usage when billed. The Management API balance is a separate row. [Setup and limits](docs/grok.md). |
 | Grok Bot | Existing Grok Bot desktop sign-in (Linux and macOS) | Opt in, install the Grok Bot desktop app, and sign in to it once. This reports the app's weekly included-usage pool — not the Management API balance, and not the Grok Build subscription. Refreshed tokens stay in ai-usagebar's cache; the app's own file is never written. |
 | MiniMax | Token Plan subscription key | Opt in with `MINIMAX_API_KEY` or config. Choose the matching global or China region; pay-as-you-go keys do not work. |
-| Google Antigravity | Local Antigravity server, `agy` itself, saved Google session, or `agy` status line | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos)); the saved-session Cloud Code API fallback answers when neither can, and is labelled `Google API` in the TUI. |
+| Google Antigravity | Local Antigravity server, `agy` itself, `agy` status line, | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS and Linux status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos-and-linux)). Direct Google Cloud Code OAuth fallback (`cloudcode-pa.googleapis.com`, labelled `Google API` in the TUI) is disabled by default. See the [configuration reference](docs/configuration.md) for details. |
 | Cursor | Existing Cursor IDE or `cursor-agent` login | Opt in and sign in once. `cursor-agent` is the headless fallback. |
 | Kiro CLI | Existing kiro-cli login | Opt in and run `kiro-cli login` once. ai-usagebar refreshes the session when needed. |
 | Nous Research | OAuth device flow | Enable `[nous]`, click **Log in with Nous Research** in the Omarchy settings panel, or run `ai-usagebar auth nous login`. Credentials are kept in ai-usagebar's separate platform config directory (`~/.config/ai-usagebar/credentials.json` on Linux). |
@@ -318,13 +329,23 @@ Keychain entry is checked only after the env var and any inline key miss.
 | Cline / ClinePass | Existing `cline` CLI login | Enable `[cline]`. No key to paste; the CLI's own credential is reused. `CLINE_API_KEY` overrides it. |
 | DeepRelay | API key (`DEEPRELAY_API_KEY` env or `[deeprelay] api_key` in config) | Set either. Opt-in. The key needs the `billing:read` scope, which the dashboard's default key carries. Reports the monthly input/output allowance, the rolling 7-day caps (which slide, so they have no reset date), the per-period dollar usage ceiling, and the pay-as-you-go wallet when it matters. |
 | Mistral | API key (`MISTRAL_API_KEY` env or `[mistral] api_key` in config) | Opt in (`[mistral]`) and supply a key; ai-usagebar never discovers credentials on its own. The key needs the `see_org_inference_usage` permission. Reports the monthly API and Vibe Code budgets, plan, reset, and pay-as-you-go flags; the API budget is omitted when the plan does not expose one. |
+| MartLLM | API key (`MARTLLM_API_KEY` env or `[martllm] api_key` in config) | Opt in (`[martllm]`) to see the prepaid USD balance available for new requests. Funds held for in-flight requests are shown separately when present. No quota meter. |
+| Experiential Labs | API key (`EXPLABS_API_KEY` env or `[explabs] api_key` in config) | Opt in. Reports the wallet and the current daily Free core token pool or paid credit allowance when the API reports one. |
+| Fireworks | API key (`FIREWORKS_API_KEY` env or `[fireworks] api_key`) and `[fireworks] account_id` | Opt in for rated USD cost month-to-date (UTC), including credit-covered usage. No wallet balance or quota meter. |
 | Muse Code | Existing file-based Muse CLI OAuth login | Enable `[muse-code]` after `muse login`. Reports subscription session/weekly quota and resets. Credentials are read only; Meta can omit quotas while the session window is idle. [Setup and limitations](docs/muse-code.md). |
 
 ### Nous credits and OpenCode Go
 
-Nous usage percentage is calculated from the subscription-credit pool only:
-`(monthly subscription credits - subscription credits remaining) / monthly subscription credits`.
-Top-up/purchased credits are not mixed into that percentage. When the Portal
+Nous plans come in two shapes, and the percentage follows whichever the Portal
+reports. A plan with rolling limits reports consumption for today, this week,
+this month and large models for the month, and leaves its credit balances at
+zero; the percentage is then the window closest to its limit, each window gets
+its own meter and countdown in the panels and the tooltip, and the credit rows
+stay visible as a secondary balance. A plan with a credit allocation reports no
+windows, and the percentage is calculated from the subscription-credit pool
+only: `(monthly subscription credits - subscription credits remaining) /
+monthly subscription credits`. Top-up/purchased credits are not mixed into that
+percentage. When the Portal
 reports them, the tooltip and TUI show subscription credits, top-up credits, and
 total usable credits as separate values. `[nous] headline = "amount"` puts those
 credits still usable on the bar instead of the percentage, the way the
@@ -387,9 +408,10 @@ and changing accounts cannot reuse another account's figures.
 
 Command Code meters spend rather than tokens, so its two rolling windows are
 priced in dollars: `$1.23 of $14.00` for the 5-hour window and `$5.24 of $35.00`
-for the weekly one. The monthly credit allowance renders as a third window with
-the derived spend against the plan's pool and a reset countdown from the
-subscription's billing period end.
+for the weekly one. When the plan allowance and monthly balance are known,
+the third window shows spend against the plan's monthly credits. Purchased
+and free credits still count toward the total balance, but never toward
+monthly spend. The subscription's billing period end supplies the reset.
 
 **There is no key to enter, and no key field in the settings panel.**
 Command Code appears in the provider selector but not in the key list, the same
@@ -484,6 +506,11 @@ stores, editor state, or browser state, and never writes the token to config or
 cache. `GITHUB_COPILOT_TOKEN` is an optional explicit environment override and
 takes precedence over GitHub CLI OAuth.
 
+On macOS, if `gh` is not found on the app's `PATH`, ai-usagebar tries the
+standard Homebrew locations. For a custom install, set `[copilot] gh_binary`
+to the full executable path; a configured path takes precedence and is the
+only one tried.
+
 ### Custom providers (static token)
 
 A service ai-usagebar does not know can still get a TUI tab and a
@@ -512,6 +539,7 @@ label = "Requests"
 used = "/usage/requests/used"    # numbers or numeric strings
 limit = "/usage/requests/limit"  # or percent = "/usage/pct" instead of used + limit
 currency = "USD"                 # optional; formats used and limit as money
+# scale = 0.01                   # optional; multiplies the amounts shown, e.g. cents to dollars
 resets_at = "/usage/requests/reset_at"   # RFC 3339, epoch seconds or epoch ms
 window_secs = 86400              # window length; reported as `window_secs` for pacing
 
@@ -519,12 +547,15 @@ window_secs = 86400              # window length; reported as `window_secs` for 
 label = "Balance"
 value = "/balance"               # string, number or boolean
 currency = "USD"                 # optional; when set, value must be numeric
+# scale = 0.01                   # optional; same as above, and value must be numeric
 ```
 
 Each metric renders as a meter with the usual severity colours; texts render
 as one-line rows. `currency` accepts a three-letter uppercase code. Known
 currencies use their symbol; other codes follow the amount (for example,
 `3.50 SEK`). A metric cannot combine `currency` with a ready-made `percent`.
+`scale` converts the numbers a row shows; see
+[Converting units with `scale`](#converting-units-with-scale).
 `brand` lets supporting frontends, currently the Omarchy
 widget, draw a built-in vendor's mark for the custom entry; omit it to keep the
 `short_name` tag. The cache under `<cache>/ai-usagebar/custom/<id>` holds the
@@ -540,6 +571,42 @@ and in every frontend that reads `usage --json`, but not in the Waybar
 widget's `--vendor` list, the TUI Settings overlay, `[ui] primary`, or the
 `vendors` catalog.
 
+#### Converting units with `scale`
+
+A custom row shows the number the API sent. That is wrong to read when the API
+counts in a smaller unit than the one you think in, such as cents, or writes a
+percentage as a fraction. `currency` does not help there, because it only adds
+the symbol and two decimals: 1250 cents with `currency = "USD"` reads
+`$1250.00`. `scale` multiplies the number before it is shown.
+
+| The API sends | Row settings | Without `scale` | With `scale` |
+|-|-|-|-|
+| `1250` (cents) | text row, `currency = "USD"`, `scale = 0.01` | `$1250.00` | `$12.50` |
+| `900` of `4000` (cents) | metric, `currency = "USD"`, `scale = 0.01` | 23%, `$900.00 of $4000.00` | 23%, `$9.00 of $40.00` |
+| `0.71` (a fraction) | metric, `percent = "/fraction"`, `scale = 100` | 1% | 71% |
+
+For example, a balance in cents:
+
+```toml
+[[custom.texts]]
+label = "Balance"
+value = "/balance_cents"
+currency = "USD"
+scale = 0.01
+```
+
+Rules:
+
+- On a metric with `used` and `limit`, `scale` changes only the amounts shown.
+  The percentage is computed from the numbers as the API sent them, so a scale
+  never moves the meter. With `percent`, it applies to that number.
+- On a text row, the value must be a number or a numeric string.
+- It must be positive and finite. Omit it to show numbers as they arrive.
+- It never applies to `resets_at`, which already accepts seconds and
+  milliseconds.
+- Changing it takes effect on the next refresh: a cached reading made with a
+  different `scale` is neither reused nor shown as a stale fallback.
+
 ### Credential resolution order (for API-key vendors)
 
 For each API-key vendor, ai-usagebar checks in this order:
@@ -550,15 +617,17 @@ For each API-key vendor, ai-usagebar checks in this order:
 
 ### Security
 
-- Inline keys belong in `~/.config/ai-usagebar/config.toml` at mode `600`.
+- Inline keys belong in the config file (see [Configuration](#configuration))
+  at mode `600`.
   Redact them before committing that file to dotfiles. Environment variables
   remain the default and avoid storing keys in the config.
 - Claude and Codex credentials stay in files managed by their official CLIs.
 - SuperGrok credentials stay inside Grok Build. ai-usagebar reads the login's
   `key` from `auth.json` and uses it in the outgoing `Authorization` headers
   of the billing request and the remaining-resets RPC; it never copies,
-  caches, refreshes, or writes that key back. Auth/config files are also
-  hashed as opaque bytes to separate caches between logins.
+  caches, refreshes, or writes that key back. The direct requests use only a
+  current first-party Grok Build login, not other entries in the same file.
+  Auth/config files are hashed as opaque bytes to separate caches between logins.
 - Cursor's `state.vscdb` and `cursor-agent` fallback `auth.json` are read-only.
 - Antigravity's keyring entry and CLI OAuth file are read-only. A refreshed
   access token goes to `antigravity/oauth.json` in the cache dir (mode `600` on
@@ -635,9 +704,12 @@ is a file, not a Keychain item.
 
 ## Configuration
 
-The optional config file is `~/.config/ai-usagebar/config.toml`. Claude,
-Codex, Z.AI, and OpenRouter are enabled by default; other providers are
-opt-in.
+The optional config file is `$XDG_CONFIG_HOME/ai-usagebar/config.toml` on
+Linux (`~/.config/ai-usagebar/config.toml` when `XDG_CONFIG_HOME` is unset)
+and `~/Library/Application Support/ai-usagebar/config.toml` on macOS. If that
+file does not exist, an existing `~/.config/ai-usagebar/config.toml` is read
+instead. Claude, Codex, Z.AI, and OpenRouter are enabled by default; other
+providers are opt-in.
 
 Both binaries also accept `--config <PATH>` to read and write an alternate
 file instead of the default (`%APPDATA%\ai-usagebar\config\config.toml` on Windows).
@@ -737,8 +809,24 @@ It exposes two read-only tools:
 
 - `get_usage` returns the same versioned report as `usage --json`. With no
   arguments it queries every enabled provider. `provider` accepts a built-in
-  slug such as `anthropic` or `openai` (or `custom:<id>`); optional `account`
-  narrows it to one named account.
+  slug such as `anthropic` or `openai`, or `custom:<id>` (`custom:<group>` for
+  grouped `[[custom]]` sources); optional `account` narrows it to one named
+  account. `format: "csv"` returns the same
+  selection as compact text instead: one row per gauge (an entry without
+  gauges gets one row carrying its `status`), resets in UTC to the minute, and
+  a `note` on the entry's first row for `stale`, unavailable models, and
+  banked reset credits. Error messages are left out; an entry that failed
+  reads `error` in the `severity` column. Use JSON when you need balances
+  or other non-gauge values. CSV is intended for MCP clients; if importing
+  it into a spreadsheet, import the text columns as text because provider
+  and account labels are untrusted.
+
+  ```csv
+  id,label,percent,reset_at,severity,note
+  anthropic@work,Session (5h),42,2026-11-19T13:04Z,low,stale
+  anthropic@work,Weekly (7d),7,2026-11-24T09:00Z,low,
+  custom:example,,,,error,
+  ```
 - `list_providers` returns the local `vendors --json` catalog without making
   network requests or exposing credential values.
 
@@ -794,7 +882,28 @@ unstated window gives a frontend nothing to pace against. A per-model quota
 pool's metric (Antigravity's "Gemini 4 Argon") carries `model_pool: true`, and
 the field is omitted otherwise: it is one model's own limit rather than a
 window the whole provider shares, so a frontend that sums a provider up in one
-figure ranks it below the shared windows. Cursor's On-Demand text row
+figure ranks it below the shared windows.
+
+For a fresh, active fixed quota with an exact duration and reset time, the
+report includes `elapsed_percent` and, after at least 10% of the window has
+elapsed and usage is non-zero, `projected_percent`: what the final percentage
+would be at the current pace, capped at 999. An unknown duration or a refill
+budget does not get a projection.
+
+`ai-usagebar usage --json --trend` also records fresh quota samples in the local
+cache. After three samples, `spark` is a Unicode sparkline and `spark_points`
+contains the same percentages (clamped to 100), with up to 12 points from one
+reset window. The cache retains up to 256 metric/window series and prunes
+samples older than eight days on the next update. It contains percentages,
+timestamps and hashed metric identities, not account names or credentials.
+Samples follow the configured report entry. A reset that moves by up to
+90 minutes is the same window, since vendors report it with sub-second jitter.
+Replacing the account in the same entry can reuse its samples until the reset
+moves further or the samples expire.
+Plain `usage --json` neither reads nor writes this trend cache. Fields that
+don't apply are omitted.
+
+Cursor's On-Demand text row
 may also carry `used_cents`, `limit_cents`, and `percent`: the spend and the
 prepaid cap in USD cents, and how much of that cap is already used (rounded
 half up, and above 100 when spend passes the cap). Those fields are omitted,
@@ -814,6 +923,19 @@ or waiting on you also carries `activity`, e.g. `{"working": 2, "waiting": 1}`,
 and an `Activity` text row reading `2 working · 1 waiting`. Both are omitted,
 not zeroed, while that account has nothing running; see
 [Local context overlay](#local-context-overlay).
+
+A Claude, Anthropic API, Codex, Cursor or GitHub Copilot entry whose official
+status page flags one of the provider's own components also carries `incident`:
+`{"severity": "degraded_performance", "title": "…", "url": "https://…"}`.
+`severity` is the status the page shows — `degraded_performance`,
+`partial_outage`, `major_outage` or `under_maintenance` — and `url` is the
+status page's address. The TUI and the tray popover (Windows, macOS and the
+opt-in Linux tray) give the provider's name the page's colour for that status (yellow, orange, red, blue) and put a `▲` / alert
+mark beside it, so the name's colour is not the only signal. The field is
+omitted when the page flags nothing or could not be reached, so its absence is
+not a health claim. `[ui] provider_status = false` turns the check off.
+Sources, matching and caching are in
+[docs/vendor-endpoints.md](docs/vendor-endpoints.md#service-status).
 
 ## Standalone TUI
 
@@ -929,10 +1051,21 @@ privileges, and does not overwrite user configuration.
 
 ### macOS menu bar and Windows tray
 
-For macOS releases, move **AI Usage.app** from the archive into `/Applications`
-and open it. The bundle includes the tray, CLI and TUI, and gives menu-bar
-managers a stable application identity. See [installation](macos/INSTALL.md),
-including migration from a bare tray executable and Hidden Bar troubleshooting.
+On macOS, when the cask is available in the tap, install **AI Usage.app**,
+`ai-usagebar` and `ai-usagebar-tui` with Homebrew:
+
+```bash
+brew install --cask akitaonrails/tap/ai-usagebar
+```
+
+Open **AI Usage** from Applications. Upgrade the cask with
+`brew upgrade --cask ai-usagebar`. The tray can notify you about new releases.
+
+For a manual install, move **AI Usage.app** from the release archive into
+`/Applications` and open it. The bundle includes the tray, CLI and TUI, and
+gives menu-bar managers a stable application identity. See
+[installation](macos/INSTALL.md) for migration from a bare tray executable and
+Hidden Bar troubleshooting.
 
 `ai-usagebar-tray` shows the same report in a popover that opens from the
 macOS menu bar or the Windows notification area. The **Popover Style** setting
@@ -979,14 +1112,46 @@ Logos shows one highest-usage percentage per starred provider (lowest remaining
 in Left), excluding hidden metrics, just like Quattro's auto window. ·
 Quattro: one chip with the selected provider's logo, short name and highest percentage.
 
+### Linux tray (opt-in)
+
+The same popover runs on Linux behind the `linux-tray` cargo feature, which
+is off by default:
+
+```sh
+# needs GTK 3, WebKitGTK 4.1 (webkit2gtk-4.1), libsoup 3, and Node.js/npm
+# (build.rs builds the popover UI in windows/popover, or reuses a complete
+# windows/popover/dist; with neither, the tray shows a placeholder page)
+cargo build --release --features linux-tray --bin ai-usagebar-tray
+./target/release/ai-usagebar-tray
+```
+
+The icon registers with any StatusNotifierItem tray (Waybar's `tray` module,
+KDE Plasma, GNOME with the AppIndicator extension); a left click toggles the
+popover and a right click opens the options menu. Start at Login writes
+`ai-usagebar-tray.desktop` in `$XDG_CONFIG_HOME/autostart` (default
+`~/.config/autostart`); an executable path containing `%` is refused, because
+autostart cannot launch it.
+On Hyprland the popover opens next to the bar on the monitor you clicked
+(placed through `hyprctl`); other Wayland compositors decide where it opens.
+`[tray] hyprctl_binary` sets that executable's absolute path (default
+`/usr/bin/hyprctl`, `~` expanded, never searched on `PATH`) for NixOS or other
+installs outside `/usr/bin`.
+In **Settings → Appearance → Theme**, **System** uses the session's GTK
+appearance. **Light** and **Dark** override it for this tray app only.
+The tray item's id is `ai-usagebar-tray`, which is what Omarchy's tray uses to
+remember a pinned icon. Not available yet on Linux: a global shortcut, Open TUI, and
+self-update (install new releases the way you installed this one).
+
 ### Desktop integrations
 
 | Integration | Supported providers | Notes |
 |---|---|---|
 | [macOS menu bar](macos/README.md) | Whatever `usage --json` reports | `ai-usagebar-tray`: WKWebView popover + each ready provider's name and usage with a chart glyph. |
-| [GNOME Shell](gnome-extension/README.md) | Menu: whatever `usage --json` reports. Top bar: Claude, Codex, OpenCode Go, Z.AI, OpenRouter, DeepSeek, Antigravity | Usage overview with native provider submenus and configurable appearance; the top bar shows one indicator per provider switched on, optionally with pace arrows instead of bars. |
+| [GNOME Shell 45–51](gnome-extension/README.md) | Menu and desktop widget: whatever `usage --json` reports. Top bar: Claude, Codex, OpenCode Go, Z.AI, OpenRouter, DeepSeek, Antigravity | Native menu, optional [desktop widget](gnome-extension/README.md#desktop-widget), and a top-bar indicator per selected provider. |
+| [GNOME Shell 42–44](gnome-extension-legacy/README.md) | Same menu and top-bar providers as GNOME 45–51 | Legacy top bar and click menu for Ubuntu 22.04 LTS and Debian 12. |
 | [KDE Plasma 6](kde-plasmoid/README.md) | Whatever `usage --json` reports | Provider tabs in the popup; vendor is per applet instance. |
 | [Linux Mint / Cinnamon](linux-mint/README.md) | Whatever `usage --json` reports | Experimental GTK dashboard with provider icons; left-click the status icon. |
+| [XFCE panel](xfce/README.md) | Same as the Waybar widget (`--vendor`) | Generic Monitor label + monospace tooltip; left-click opens the TUI. One monitor per provider. |
 | [Windows tray](windows/README.md) | Whatever `usage --json` reports | NotifyIcon + WebView2 popover; left-click the tray icon. |
 | [Claude Code mod](claude-code-mod/README.md) | Claude (Desktop accounts) | `/claude-account` in a Claude Code session: switch the Claude Desktop account, each with its quota. macOS. |
 
@@ -1163,7 +1328,7 @@ Claude Desktop or CLI login. The dedicated
 - Waybar modules for personal and work subscriptions;
 - macOS Desktop and CLI switching, backups, and history conflicts.
 
-### Multiple Antigravity CLI accounts (macOS)
+### Multiple Antigravity CLI accounts (macOS and Linux)
 
 If you keep separate `agy` terminal sessions signed into different Google
 accounts, install the official status-line integration once:
@@ -1177,9 +1342,12 @@ configuration. The popover and `ai-usagebar usage --json` then show one entry
 per distinct account with a live `agy` process; multiple terminals for the same
 account are deduplicated, and the number of entries follows the active
 accounts. Names use a masked address such as `j***@gmail.com`.
-Public account IDs are opaque and stable on this Mac; sessions remain listed
+Public account IDs are opaque and stable on this machine; sessions remain listed
 while `agy` is running, with snapshots marked stale after 15 minutes without a
 new status-line payload.
+
+On Linux, an `agy` launcher symlinked to `antigravity` is recognized when the
+process name is still `agy`.
 
 This integration reads only the CLI's status-line payload. It does not read,
 copy, or store OAuth tokens, prompts, project paths, or transcripts. When no
@@ -1191,7 +1359,13 @@ status line while preserving other Antigravity settings, run:
 ai-usagebar antigravity remove-statusline
 ```
 
-This multi-account integration is currently macOS-only.
+This multi-account integration supports macOS and Linux (including WSL). On
+Linux, sessions launched with isolated `HOME` directories need a shared
+`XDG_CACHE_HOME` so snapshots land in the same cache directory, and a Windows
+monitor does not automatically read snapshots written inside WSL. To show
+those accounts in the Windows tray, publish the WSL report and map it with
+`[[custom]]` sources: see "Accounts signed in inside WSL" in
+[`windows/README.md`](windows/README.md).
 
 ### Multiple OpenRouter accounts
 
@@ -1291,8 +1465,8 @@ make clippy                                        # cargo clippy -D warnings
 - `q` / `Esc` / `Ctrl-C` — quit
 
 The TUI refreshes every 60 seconds. During a refresh it keeps the current values
-visible with a `↻` marker. If the request fails, the last snapshot remains on
-screen and is marked stale.
+visible with a `↻` marker. If the request fails, usable cached data is marked
+stale. If the provider cannot use its cache, the TUI shows the error.
 
 OpenRouter uses the same layout for balance, usage by period, and account tier:
 
@@ -1334,7 +1508,8 @@ The reader handles Claude Code's undocumented local JSONL defensively:
 
 - it reads bounded tails from the 100 most recently modified top-level
   sessions;
-- it ignores corrupt records and `subagents` sidechains;
+- it ignores corrupt records, `subagents` sidechains, and the `<synthetic>`
+  notices Claude Code writes for a usage limit or an API error;
 - it does not follow discovered symlinks;
 - it performs filesystem work off the UI thread.
 
@@ -1373,6 +1548,10 @@ Press `s` while the TUI is open. The overlay lets you:
   press `Ctrl-V` to reveal or hide them. The provider's configured environment
   variable still wins at runtime; the inline key is the fallback. Saving a
   non-empty key also sets that provider's `enabled = true`.
+- Turn one account of a provider off and on again, when a provider has
+  named accounts. An account that is off is not shown and not fetched, and
+  stays configured (`[ui] hidden_accounts`; see
+  [Turning one account off](docs/configuration.md#turning-one-account-off)).
 
 Key bindings inside the overlay:
 
@@ -1382,8 +1561,17 @@ Key bindings inside the overlay:
 - `Ctrl-S` — save and close
 - `Esc` — discard and close
 
-Save updates `~/.config/ai-usagebar/config.toml` through `toml_edit`, preserving
-comments and unrelated settings. The file is set to mode `600`.
+Use your terminal's **Paste** command (`Cmd-V` on macOS) to insert a key at
+the cursor; `Ctrl-V` only toggles visibility. In terminals that support
+bracketed paste, the entire paste is accepted only in a focused API-key
+field, with the primary-vendor picker closed. Empty text, control characters
+(including newlines), or a resulting key longer than 16 KiB are rejected
+without inserting a partial key. Pasting elsewhere does not trigger TUI
+shortcuts. Pasting does not save or reveal a masked key.
+
+Save updates the config file (its path on each OS is under
+[Configuration](#configuration)) through `toml_edit`, preserving comments and
+unrelated settings. The file is set to mode `600`.
 
 Omarchy's native QML form uses the same Rust persistence path and semantics.
 It never loads stored key values into the long-lived shell process: blank means
@@ -1393,6 +1581,7 @@ After saving:
 
 - TUI tabs fetch again immediately.
 - Waybar modules configured with `signal: 13` refresh through `SIGRTMIN+13`.
+- Waybar refresh signaling is skipped on macOS and Windows.
 - Other Waybar modules refresh on their next interval. Run
   `pkill -SIGUSR2 waybar` to force a full reload.
 
@@ -1400,6 +1589,7 @@ After saving:
 
 - One Dark palette by default.
 - Auto-merges with the active Omarchy theme at `~/.local/state/omarchy/current/theme/colors.toml` (the older `~/.config/omarchy/current/theme/colors.toml` location is still read when that file is absent).
+- The TUI picks up palette changes while open, using Omarchy's accent, selection, and status colors. Older theme color names still work.
 - Per-color overrides: `--color-low`, `--color-mid`, `--color-high`, `--color-critical` (claudebar-compatible).
 
 ## Changelog

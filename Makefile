@@ -9,7 +9,8 @@ PLASMOID_ID ?= io.github.akitaonrails.ai-usagebar
 PLASMOID_DIR = $(abspath $(DESTDIR)$(PREFIX))/share/plasma/plasmoids/$(PLASMOID_ID)
 
 .PHONY: build install uninstall install-plasmoid uninstall-plasmoid \
-	test desktop-test plugin-test omarchy-visual-test mint-test mint-runtime-test \
+	plasmoid-i18n kde-i18n-test \
+	test desktop-test plugin-test omarchy-visual-test mint-test mint-runtime-test xfce-test \
 	macos-app macos-app-dist \
 	qml-lint qml-test mjs-probe smoke clippy fmt clean
 
@@ -47,10 +48,24 @@ uninstall:
 # duplicate the files in git).
 PROVIDER_ICONS_SRC = windows/popover/src/icons/providers
 
+# gettext catalogs for the applet's own strings, compiled into
+# kde-plasmoid/package/contents/locale (gitignored). Plasma reads them from
+# contents/locale/<lang>/LC_MESSAGES/ inside the package. The explicit build
+# target requires GNU gettext; install-plasmoid can install without it.
+plasmoid-i18n:
+	kde-plasmoid/build-translations.sh
+
 install-plasmoid:
+	@test ! -L "$(PLASMOID_DIR)" || { echo "Remove the dev symlink at $(PLASMOID_DIR) before a copy install." >&2; exit 1; }
+	@test ! -L "$(PLASMOID_DIR)/contents" || { echo "The plasmoid contents must be a directory, not a symlink." >&2; exit 1; }
+	kde-plasmoid/build-translations.sh --optional
+	rm -rf -- "$(PLASMOID_DIR)/contents/locale"
 	cd kde-plasmoid/package && find metadata.json contents -type f \
-	  ! -path 'contents/icons/providers/*' \
+	  ! -path 'contents/icons/providers/*' ! -path 'contents/locale/*' \
 	  -exec install -Dm644 -- {} "$(PLASMOID_DIR)/{}" \;
+	@if [ -d kde-plasmoid/package/contents/locale ]; then \
+	  cp -R -- kde-plasmoid/package/contents/locale "$(PLASMOID_DIR)/contents/"; \
+	fi
 	install -d "$(PLASMOID_DIR)/contents/icons/providers"
 	install -Dm644 -- $(PROVIDER_ICONS_SRC)/*.svg \
 	  "$(PLASMOID_DIR)/contents/icons/providers/"
@@ -58,12 +73,33 @@ install-plasmoid:
 uninstall-plasmoid:
 	rm -rf -- "$(PLASMOID_DIR)"
 
+kde-i18n-test:
+	python3 kde-plasmoid/test_translations.py
+
 test:
 	cargo test
 	$(MAKE) desktop-test
 	$(MAKE) plugin-test
 	$(MAKE) mint-test
+	$(MAKE) xfce-test
 	$(MAKE) macos-package-test
+	$(MAKE) wsl-recipe-test
+
+.PHONY: wsl-recipe-test
+wsl-recipe-test:
+	python3 scripts/test-wsl-recipe.py
+
+# The provider status mark matches status-page components by exact name, so a
+# renamed component stops marking its provider without any error. This asks the
+# live pages (no credentials) and fails naming what is gone; a page that does
+# not answer 200 is reported and skipped, so offline it passes having checked
+# nothing. `--nocapture` is what makes that visible: without it a passing run
+# prints neither the pages it checked nor the ones it skipped. It is
+# `#[ignore]`d for plain `cargo test`, which must stay offline: the AUR
+# package runs it.
+.PHONY: status-pages-test
+status-pages-test:
+	cargo test --test live status_page_components_live -- --ignored --nocapture
 
 .PHONY: macos-package-test
 macos-package-test:
@@ -101,6 +137,8 @@ desktop-test:
 	node gnome-extension/report-model.test.mjs
 	node gnome-extension/prefs.test.mjs
 	node gnome-extension/terminal.test.mjs
+	node gnome-extension/widget-model.test.mjs
+	node gnome-extension-legacy/legacy-parity.test.mjs
 	node kde-plasmoid/plasmoid-logic.test.mjs
 	node windows/popover/popover.test.mjs
 
@@ -123,6 +161,11 @@ omarchy-visual-test:
 
 mint-test:
 	PYTHONPATH=linux-mint python3 -m unittest discover -s linux-mint -p 'test_tray_model.py'
+
+xfce-test:
+	@if [ "$$(uname -s)" = Linux ]; then \
+		python3 -m unittest discover -s xfce -p 'test_genmon.py'; \
+	fi
 
 mint-runtime-test:
 	PYTHONPATH=linux-mint /usr/bin/python3 -m unittest discover -s linux-mint -p 'test_tray_runtime.py'

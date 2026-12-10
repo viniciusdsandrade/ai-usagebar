@@ -25,10 +25,10 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui_bubbletea_theme::BubbleTheme;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, value};
@@ -138,6 +138,30 @@ pub const KEY_VENDORS: &[KeyVendor] = &[
         note: "key needs the billing:read scope",
     },
     KeyVendor {
+        id: VendorId::ExperientialLabs,
+        label: "Experiential Labs",
+        section: VendorId::ExperientialLabs.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "",
+    },
+    KeyVendor {
+        id: VendorId::MartLlm,
+        label: "MartLLM",
+        section: VendorId::MartLlm.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "",
+    },
+    KeyVendor {
+        id: VendorId::Fireworks,
+        label: "Fireworks",
+        section: VendorId::Fireworks.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "also set [fireworks] account_id",
+    },
+    KeyVendor {
         id: VendorId::Mistral,
         label: "Mistral",
         section: VendorId::Mistral.config_section(),
@@ -210,12 +234,14 @@ pub const PROVIDER_SWITCH_COUNT: usize = VendorId::all().len();
 
 /// Which control has keyboard focus. `Key(i)` indexes into [`KEY_VENDORS`];
 /// `Vendor(i)` indexes the provider on/off rows, parallel to
-/// `SettingsState::vendors` / `VendorId::all()`.
+/// `SettingsState::vendors` / `VendorId::all()`; `Account(i)` indexes
+/// `SettingsState::accounts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Primary,
     Key(usize),
     Vendor(usize),
+    Account(usize),
     NotifyEnabled,
     NotifyThreshold,
     Save,
@@ -242,25 +268,35 @@ pub enum SettingsRow {
 }
 
 impl Focus {
-    pub fn next(self) -> Self {
+    /// The control after this one. `accounts` is how many account rows the
+    /// overlay lists (`SettingsState::accounts`); with none, the ring goes
+    /// from the last provider straight to the notification toggle.
+    pub fn next(self, accounts: usize) -> Self {
         match self {
             Focus::Primary => Focus::Key(0),
             Focus::Key(i) if i + 1 < KEY_VENDORS.len() => Focus::Key(i + 1),
             Focus::Key(_) => Focus::Vendor(0),
             Focus::Vendor(i) if i + 1 < PROVIDER_SWITCH_COUNT => Focus::Vendor(i + 1),
+            Focus::Vendor(_) if accounts > 0 => Focus::Account(0),
             Focus::Vendor(_) => Focus::NotifyEnabled,
+            Focus::Account(i) if i + 1 < accounts => Focus::Account(i + 1),
+            Focus::Account(_) => Focus::NotifyEnabled,
             Focus::NotifyEnabled => Focus::NotifyThreshold,
             Focus::NotifyThreshold => Focus::Save,
             Focus::Save => Focus::Primary,
         }
     }
-    pub fn prev(self) -> Self {
+    /// The control before this one; `accounts` as in [`Focus::next`].
+    pub fn prev(self, accounts: usize) -> Self {
         match self {
             Focus::Primary => Focus::Save,
             Focus::Key(0) => Focus::Primary,
             Focus::Key(i) => Focus::Key(i - 1),
             Focus::Vendor(0) => Focus::Key(KEY_VENDORS.len() - 1),
             Focus::Vendor(i) => Focus::Vendor(i - 1),
+            Focus::Account(0) => Focus::Vendor(PROVIDER_SWITCH_COUNT - 1),
+            Focus::Account(i) => Focus::Account(i - 1),
+            Focus::NotifyEnabled if accounts > 0 => Focus::Account(accounts - 1),
             Focus::NotifyEnabled => Focus::Vendor(PROVIDER_SWITCH_COUNT - 1),
             Focus::NotifyThreshold => Focus::NotifyEnabled,
             Focus::Save => Focus::NotifyThreshold,
@@ -379,6 +415,18 @@ pub struct ProviderSwitch {
     pub dirty: bool,
 }
 
+/// One account's on/off row, backed by `[ui] hidden_accounts`. `id` is the
+/// report entry id the list stores; `enabled = false` lists it, which leaves
+/// the account out of the TUI and the report and stops fetching it, with its
+/// config block and credentials untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSwitch {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub dirty: bool,
+}
+
 /// Mutable state of the overlay while open.
 #[derive(Debug, Clone)]
 pub struct SettingsState {
@@ -392,6 +440,10 @@ pub struct SettingsState {
     /// One on/off switch per known vendor ([`VendorId::all()` order), so any
     /// provider can be turned on or off from the overlay (#244).
     pub vendors: Vec<ProviderSwitch>,
+    /// One on/off switch per named account and per default account beside
+    /// them. Empty until [`Self::with_account_rows`] fills it: `settings show`
+    /// and `settings apply` do not carry accounts.
+    pub accounts: Vec<AccountSwitch>,
     /// `[notifications] enabled` toggle. Written back only once toggled.
     pub notify_enabled: bool,
     pub notify_enabled_dirty: bool,
@@ -411,6 +463,26 @@ impl SettingsState {
         Self::from_config_with(cfg, |name| {
             std::env::var_os(name).is_some_and(|v| !v.is_empty())
         })
+    }
+
+    /// This state with the account on/off rows of `cfg`, which only the TUI
+    /// overlay shows. `tabs` is the tab list before `[ui] hidden_accounts`
+    /// applies, so an account that is off still has a row to turn it on
+    /// with; which accounts get one is
+    /// [`crate::report::account_switch_rows`]'s decision. The TUI opens the
+    /// overlay with `SettingsState::from_config(&cfg)` followed by
+    /// `.with_account_rows(&cfg, &all_tabs_with_desktop(&cfg))`.
+    pub fn with_account_rows(mut self, cfg: &Config, tabs: &[crate::tui::app::TabId]) -> Self {
+        self.accounts = crate::report::account_switch_rows(cfg, tabs)
+            .into_iter()
+            .map(|(id, label)| AccountSwitch {
+                enabled: !cfg.ui.is_account_hidden(&id),
+                id,
+                label,
+                dirty: false,
+            })
+            .collect();
+        self
     }
 
     /// [`Self::from_config`] with an injected environment lookup.
@@ -474,6 +546,7 @@ impl SettingsState {
                     dirty: false,
                 })
                 .collect(),
+            accounts: Vec::new(),
             notify_enabled: cfg.notifications.enabled,
             notify_enabled_dirty: false,
             notify_threshold: KeyInput::from_config(Some(&cfg.notifications.threshold.to_string())),
@@ -494,11 +567,11 @@ impl SettingsState {
     /// Move focus through the ring. [`Focus::next`]/[`Focus::prev`] own the
     /// order; these wrappers keep the call sites reading as state methods.
     fn next_focus(&self) -> Focus {
-        self.focus.next()
+        self.focus.next(self.accounts.len())
     }
 
     fn prev_focus(&self) -> Focus {
-        self.focus.prev()
+        self.focus.prev(self.accounts.len())
     }
 }
 
@@ -529,6 +602,31 @@ fn saved_status() -> String {
         crate::config::config_path_hint(),
         PERMS_NOTE
     )
+}
+
+/// Insert a complete terminal paste only into the focused credential field.
+/// Reject invalid input atomically, without executing any pasted control keys.
+pub fn handle_paste(state: &mut SettingsState, text: &str) {
+    const REJECTED: &str = "paste rejected: use a single-line key of at most 16 KiB";
+    if state.picker.is_some() || text.is_empty() {
+        return;
+    }
+    let Some(input) = state.focused_key_mut() else {
+        return;
+    };
+    if text.chars().any(char::is_control)
+        || text.len() > MAX_API_KEY_BYTES.saturating_sub(input.buf.len())
+    {
+        state.status = REJECTED.into();
+        return;
+    }
+    let byte_idx = input.char_to_byte(input.cursor);
+    input.buf.insert_str(byte_idx, text);
+    input.cursor += text.chars().count();
+    input.dirty = true;
+    if state.status == REJECTED {
+        state.status.clear();
+    }
 }
 
 /// Key map. Returns the action to perform after the keypress.
@@ -593,6 +691,7 @@ pub fn handle_key(state: &mut SettingsState, code: KeyCode, mods: KeyModifiers) 
             }
         }
         Focus::Vendor(i) => handle_provider_switch(state, i, code),
+        Focus::Account(i) => handle_account_switch(state, i, code),
         Focus::NotifyEnabled => handle_notify_enabled(state, code),
         Focus::NotifyThreshold => handle_threshold_input(&mut state.notify_threshold, code),
         Focus::Save => {
@@ -689,6 +788,17 @@ fn handle_provider_switch(state: &mut SettingsState, index: usize, code: KeyCode
     }
 }
 
+/// One account row (`[ui] hidden_accounts`): the same keys as a provider
+/// row, and the same rule that only a touched row is written.
+fn handle_account_switch(state: &mut SettingsState, index: usize, code: KeyCode) {
+    if matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Char(' '))
+        && let Some(switch) = state.accounts.get_mut(index)
+    {
+        switch.enabled = !switch.enabled;
+        switch.dirty = true;
+    }
+}
+
 /// The `[notifications] threshold` field: an edit buffer that only accepts
 /// digits, so the value can never be something save would have to reject as
 /// non-numeric (range is still checked at save).
@@ -771,6 +881,19 @@ pub fn save_to_path(state: &SettingsState, path: &Path) -> Result<()> {
                 crate::config::set_vendor_enabled_in_doc(doc, id.slug(), switch.enabled)?;
             }
         }
+
+        // Account switches: only toggled rows. With none toggled the setter
+        // gets no update and leaves `[ui] hidden_accounts` exactly as it is
+        // written, which is every `settings apply` (it carries no account
+        // rows) and most overlay saves; with some, the ids it was not given
+        // keep their place and their comments.
+        let account_updates: Vec<(String, bool)> = state
+            .accounts
+            .iter()
+            .filter(|switch| switch.dirty)
+            .map(|switch| (switch.id.clone(), switch.enabled))
+            .collect();
+        crate::config::set_hidden_accounts_in_doc(doc, &account_updates)?;
 
         // [notifications]: each field is written only when the user touched it,
         // so an untouched overlay save leaves an absent/commented section alone.
@@ -1532,6 +1655,8 @@ struct BodyLayout {
     primary: usize,
     first_key: usize,
     first_vendor: usize,
+    /// First account row; meaningful only when there are account rows.
+    first_account: usize,
     notify_enabled: usize,
     notify_threshold: usize,
     save: usize,
@@ -1539,14 +1664,22 @@ struct BodyLayout {
     rows: usize,
 }
 
-fn body_layout(keys: usize, vendors: usize) -> BodyLayout {
+fn body_layout(keys: usize, vendors: usize, accounts: usize) -> BodyLayout {
     let first_key = 4;
     let first_vendor = first_key + keys + 2;
-    let notify_enabled = first_vendor + vendors + 2;
+    // The Accounts section (header, rows, blank line) exists only when it has
+    // rows, so with none every line below sits where it always did.
+    let first_account = first_vendor + vendors + 2;
+    let notify_enabled = if accounts > 0 {
+        first_account + accounts + 2
+    } else {
+        first_account
+    };
     BodyLayout {
         primary: 1,
         first_key,
         first_vendor,
+        first_account,
         notify_enabled,
         notify_threshold: notify_enabled + 1,
         save: notify_enabled + 3,
@@ -1556,11 +1689,12 @@ fn body_layout(keys: usize, vendors: usize) -> BodyLayout {
 
 /// The body line the focused control renders on.
 fn focus_line(state: &SettingsState) -> usize {
-    let layout = body_layout(KEY_VENDORS.len(), state.vendors.len());
+    let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), state.accounts.len());
     match state.focus {
         Focus::Primary => layout.primary,
         Focus::Key(i) => layout.first_key + i,
         Focus::Vendor(i) => layout.first_vendor + i,
+        Focus::Account(i) => layout.first_account + i,
         Focus::NotifyEnabled => layout.notify_enabled,
         Focus::NotifyThreshold => layout.notify_threshold,
         Focus::Save => layout.save,
@@ -1596,7 +1730,7 @@ pub fn render(
     theme: &Theme,
     hits: &mut Vec<(SettingsRow, Rect)>,
 ) {
-    let modal = centered_rect(74, 88, area);
+    let modal = settings_rect(area);
     f.render_widget(Clear, modal);
 
     let bubble = bubble_theme(theme);
@@ -1604,33 +1738,53 @@ pub fn render(
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    // Body (everything but the pinned hint) + a 1-line hint footer.
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(inner);
+    // Keep feedback and hints in view while editing a field far from Save.
+    // On a very short terminal leave room for at least one body row.
+    let status_height = u16::from(!state.status.is_empty() && inner.height >= 3);
+    let [body, status, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_height),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
 
     // The body long outgrew every terminal once each provider got a row, so
     // the view follows the focus ring. Compute the offset up front: hit rects
     // must be recorded at the *rendered* row (unscrolled position minus the
     // scroll offset), or a click selects the control `scroll` rows away from
     // the one the user sees.
-    let layout = body_layout(KEY_VENDORS.len(), state.vendors.len());
-    let total = layout.rows + usize::from(!state.status.is_empty());
-    let scroll = follow_focus_scroll(focus_line(state), total, chunks[0].height, state.scroll);
+    let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), state.accounts.len());
+    let total = layout.rows;
+    let scroll = follow_focus_scroll(focus_line(state), total, body.height, state.scroll);
     state.scroll = scroll;
+    let visible = usize::from(body.height);
+    if total > visible && visible > 0 && modal.width >= 2 {
+        let rail = Rect::new(modal.right() - 1, body.y, 1, body.height);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(bubble.border)
+            .thumb_symbol("┃")
+            .thumb_style(bubble.accent);
+        let mut position = ScrollbarState::new(total - visible + 1)
+            .viewport_content_length(visible)
+            .position(usize::from(scroll));
+        f.render_stateful_widget(scrollbar, rail, &mut position);
+    }
 
     // A row's on-screen y is the body top plus its line index minus the scroll
     // offset (each rendered line is exactly one row). Recorded alongside each
     // interactive row so a mouse click maps back to a focus target. Rows
     // scrolled past either edge of the body are not rendered and get no rect.
     let row_at = |line: usize| {
-        let top = chunks[0].y;
-        let bottom = top.saturating_add(chunks[0].height);
+        let top = body.y;
+        let bottom = top.saturating_add(body.height);
         let y = top.saturating_add(line as u16).checked_sub(scroll)?;
         (y >= top && y < bottom).then_some(Rect::new(inner.x, y, inner.width, 1))
     };
 
+    let body_hits_start = hits.len();
     // — Primary vendor + API keys header —
     let mut lines: Vec<Line> = vec![
         section_header("Primary vendor", "shown first on the bar / TUI", &bubble),
@@ -1702,6 +1856,39 @@ pub fn render(
     }
     lines.push(Line::from(""));
 
+    // — Accounts on/off (`[ui] hidden_accounts`) — only when a provider has
+    // named accounts, or the list already names something.
+    if !state.accounts.is_empty() {
+        lines.push(section_header(
+            "Accounts",
+            "one account of a provider; off is not fetched",
+            &bubble,
+        ));
+        // Account labels run past the 11-column padding ("Claude · work"),
+        // so pad them to the longest one and the on/off values line up.
+        let label_w = state
+            .accounts
+            .iter()
+            .map(|switch| crate::display::text_width(&switch.label))
+            .max()
+            .unwrap_or(0);
+        for (i, switch) in state.accounts.iter().enumerate() {
+            let focused = state.focus == Focus::Account(i);
+            let pad = label_w - crate::display::text_width(&switch.label);
+            let label = format!("{}{}", switch.label, " ".repeat(pad));
+            if let Some(r) = row_at(lines.len()) {
+                let (value_x, value_w) = switch_cell(&label, switch_value(switch.enabled), focused);
+                hits.push((
+                    SettingsRow::Switch(Focus::Account(i), KeyCode::Char(' '), KeyModifiers::NONE),
+                    Rect::new(r.x.saturating_add(value_x), r.y, value_w, 1),
+                ));
+                hits.push((SettingsRow::Focus(Focus::Account(i)), r));
+            }
+            lines.push(switch_row(&label, switch.enabled, focused, &bubble));
+        }
+        lines.push(Line::from(""));
+    }
+
     // — Notifications —
     lines.push(section_header(
         "Notifications",
@@ -1727,24 +1914,30 @@ pub fn render(
     lines.push(notify_threshold_line(state, &bubble));
     lines.push(Line::from(""));
 
-    // — Save + status —
+    // — Save —
     if let Some(r) = row_at(lines.len()) {
         hits.push((SettingsRow::Focus(Focus::Save), r));
     }
     lines.push(save_line(state.focus == Focus::Save, &bubble));
-    if !state.status.is_empty() {
+    if status.height > 0 {
         let ok = state.status.starts_with("saved");
         let mark = if ok { "  ✓ " } else { "  ✗ " };
         let style = if ok { bubble.accent } else { bubble.selected };
-        lines.push(Line::from(vec![
+        let message = Line::from(vec![
             Span::styled(mark, style.add_modifier(Modifier::BOLD)),
             Span::styled(state.status.clone(), bubble.muted),
-        ]));
+        ]);
+        f.render_widget(Paragraph::new(message), status);
     }
 
     // The view follows the focus ring; `scroll` was computed (and persisted
     // into the state) before the hit rects were recorded.
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), chunks[0]);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    // Some controls start beyond the visible text in a narrow modal.
+    for (_, rect) in &mut hits[body_hits_start..] {
+        *rect = rect.intersection(body);
+    }
+    hits.retain(|(_, rect)| !rect.is_empty());
 
     // Context-aware hint footer.
     /// One hint segment: the key label, its description, and the synthetic key a
@@ -1785,7 +1978,7 @@ pub fn render(
             ),
             ("esc", "close", Some((KeyCode::Esc, KeyModifiers::NONE))),
         ],
-        Focus::Vendor(_) | Focus::NotifyEnabled => &[
+        Focus::Vendor(_) | Focus::Account(_) | Focus::NotifyEnabled => &[
             ("↑↓/tab", "move", None),
             (
                 "←→/space",
@@ -1820,26 +2013,27 @@ pub fn render(
         ],
     };
     let hint = bubble.help_line(segments.iter().map(|(key, desc, _)| (*key, *desc)));
-    f.render_widget(Paragraph::new(hint), chunks[1]);
+    f.render_widget(Paragraph::new(hint), footer);
 
     // Help draws each segment as "key description" joined by " • " (3 cells,
     // same separator the main footer replicates for its click targets), left
     // aligned from the row's first cell. Record the same cells for segments
     // with a click payload, clipped to the visible row width.
-    let right = chunks[1].x.saturating_add(chunks[1].width);
-    let mut x = chunks[1].x;
+    let right = footer.right();
+    let mut x = footer.x;
     for (key, desc, action) in segments {
         let width = (crate::display::text_width(key) as u16)
             .saturating_add(1)
             .saturating_add(crate::display::text_width(desc) as u16);
         if let Some((code, mods)) = action
             && x < right
+            && footer.height > 0
         {
             let visible = width.min(right.saturating_sub(x));
             if visible > 0 {
                 hits.push((
                     SettingsRow::HintKey(*code, *mods),
-                    Rect::new(x, chunks[1].y, visible, 1),
+                    Rect::new(x, footer.y, visible, 1),
                 ));
             }
         }
@@ -1849,7 +2043,7 @@ pub fn render(
     // The primary-vendor picker floats over the body when open, drawn last so
     // it lands on top of everything already rendered.
     if state.picker.is_some() {
-        render_primary_picker(f, state, &bubble, chunks[0], hits);
+        render_primary_picker(f, state, &bubble, body, hits);
     }
 }
 
@@ -1868,17 +2062,22 @@ fn render_primary_picker(
         return;
     }
     let pad = primary_name_pad(state) as usize;
-    let width = u16::try_from(pad + 6).unwrap_or(u16::MAX).min(body.width);
-    if width < 4 {
+    let offset_x = if body.width >= 6 { 2 } else { 0 };
+    let offset_y = if body.height >= 5 { 2 } else { 0 };
+    let width = u16::try_from(pad + 6)
+        .unwrap_or(u16::MAX)
+        .min(body.width - offset_x);
+    let height = u16::try_from(count + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.height - offset_y);
+    if width < 4 || height < 3 {
         return;
     }
-    // Anchor under the radio row (body line 1), capped to the body bottom.
-    let height = (count as u16 + 2)
-        .min(body.bottom().saturating_sub(body.y + 2))
-        .max(3);
+    // Anchor under the radio row when the body has room. On a short body,
+    // overlay that row too so the picker cannot spill through the footer.
     let area = Rect::new(
-        body.x.saturating_add(2),
-        body.y.saturating_add(2),
+        body.x.saturating_add(offset_x),
+        body.y.saturating_add(offset_y),
         width,
         height,
     );
@@ -2065,8 +2264,13 @@ fn provider_row(
     focused: bool,
     theme: &BubbleTheme,
 ) -> Line<'static> {
-    let label = padded_label(id.display_name());
-    let value = switch_value(switch.enabled);
+    switch_row(id.display_name(), switch.enabled, focused, theme)
+}
+
+/// A labelled on/off row: what a provider row and an account row both are.
+fn switch_row(label: &str, enabled: bool, focused: bool, theme: &BubbleTheme) -> Line<'static> {
+    let label = padded_label(label);
+    let value = switch_value(enabled);
     if focused {
         Line::from(vec![
             theme.span("   "),
@@ -2174,10 +2378,10 @@ fn save_line(focused: bool, theme: &BubbleTheme) -> Line<'static> {
     ])
 }
 
-/// Center a rectangle of `percent_x * percent_y` over `r`.
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_h = (r.height * percent_y) / 100;
-    let popup_w = (r.width * percent_x) / 100;
+/// Keep the settings controls usable on small terminals and near each other on wide ones.
+fn settings_rect(r: Rect) -> Rect {
+    let popup_h = (u32::from(r.height) * 88 / 100) as u16;
+    let popup_w = r.width.saturating_sub(2).min(88);
     Rect {
         x: r.x + (r.width - popup_w) / 2,
         y: r.y + (r.height - popup_h) / 2,
@@ -2244,6 +2448,7 @@ mod tests {
                     dirty: false,
                 })
                 .collect(),
+            accounts: Vec::new(),
             notify_enabled: true,
             notify_enabled_dirty: false,
             notify_threshold: KeyInput::from_config(Some("97")),
@@ -2270,7 +2475,7 @@ mod tests {
         // Full cycle = Primary + N key rows + every provider switch + both
         // notification fields + Save.
         for _ in 0..(KEY_VENDORS.len() + PROVIDER_SWITCH_COUNT + 4) {
-            f = f.next();
+            f = f.next(0);
             seen.push(f);
         }
         // Primary, Key(0..n), Vendor(0..m), NotifyEnabled, NotifyThreshold,
@@ -2286,24 +2491,24 @@ mod tests {
         assert!(seen.contains(&Focus::Save));
         // prev() is the inverse of next() at every joint of the ring (#244
         // inserted the provider rows between the credentials and alerts).
-        assert_eq!(Focus::Primary.next().prev(), Focus::Primary);
-        assert_eq!(Focus::Save.prev().next(), Focus::Save);
+        assert_eq!(Focus::Primary.next(0).prev(0), Focus::Primary);
+        assert_eq!(Focus::Save.prev(0).next(0), Focus::Save);
         assert_eq!(
-            Focus::Key(KEY_VENDORS.len() - 1).next(),
+            Focus::Key(KEY_VENDORS.len() - 1).next(0),
             Focus::Vendor(0),
             "the first provider row follows the last credential"
         );
-        assert_eq!(Focus::Vendor(0).prev(), Focus::Key(KEY_VENDORS.len() - 1));
+        assert_eq!(Focus::Vendor(0).prev(0), Focus::Key(KEY_VENDORS.len() - 1));
         assert_eq!(
-            Focus::Vendor(PROVIDER_SWITCH_COUNT - 1).next(),
+            Focus::Vendor(PROVIDER_SWITCH_COUNT - 1).next(0),
             Focus::NotifyEnabled
         );
         assert_eq!(
-            Focus::NotifyEnabled.prev(),
+            Focus::NotifyEnabled.prev(0),
             Focus::Vendor(PROVIDER_SWITCH_COUNT - 1)
         );
-        assert_eq!(Focus::NotifyThreshold.next(), Focus::Save);
-        assert_eq!(Focus::Primary.prev(), Focus::Save);
+        assert_eq!(Focus::NotifyThreshold.next(0), Focus::Save);
+        assert_eq!(Focus::Primary.prev(0), Focus::Save);
     }
 
     /// The focus ring must track the real vendor enumeration, not a stale
@@ -2445,6 +2650,7 @@ mod tests {
             VendorId::Moonshot,
             VendorId::Grok,
             VendorId::Mistral,
+            VendorId::Fireworks,
         ] {
             assert!(
                 KEY_VENDORS.iter().any(|kv| kv.id == id),
@@ -3333,6 +3539,195 @@ api_key_env = "OPENROUTER_WORK_API_KEY"
     }
 
     #[test]
+    fn paste_inserts_at_unicode_cursor_without_revealing_or_changing_other_fields() {
+        let mut s = blank_state(VendorId::Anthropic);
+        let i = key_index(VendorId::Grok);
+        s.focus = Focus::Key(i);
+        s.keys[i] = KeyInput::from_config(Some("α尾"));
+        s.keys[i].move_left();
+        handle_paste(&mut s, "test-🔑");
+        assert_eq!(s.keys[i].buf, "αtest-🔑尾");
+        assert_eq!(s.keys[i].cursor, 7);
+        assert!(s.keys[i].dirty);
+        assert_eq!(s.keys[i].display(), "•".repeat(8));
+        assert!(
+            s.keys
+                .iter()
+                .enumerate()
+                .all(|(j, key)| j == i || !key.dirty)
+        );
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.status.is_empty());
+
+        // Explicit reveal remains controlled by the existing Ctrl-V binding.
+        handle_key(&mut s, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        handle_paste(&mut s, "z");
+        assert!(s.keys[i].revealed);
+        assert_eq!(s.keys[i].buf, "αtest-🔑z尾");
+    }
+
+    #[test]
+    fn paste_rejects_empty_controls_and_oversized_values_atomically() {
+        let mut s = blank_state(VendorId::Anthropic);
+        s.focus = Focus::Key(0);
+        for text in [
+            "",
+            "test\nkey",
+            "test\r\n",
+            "test\tkey",
+            "test\0key",
+            "\u{1b}q",
+            "\u{7f}",
+            "\u{85}",
+        ] {
+            s.keys[0] = KeyInput::from_config(Some("keep"));
+            s.keys[0].move_left();
+            s.status.clear();
+            handle_paste(&mut s, text);
+            assert_eq!(s.keys[0].buf, "keep");
+            assert_eq!(s.keys[0].cursor, 3);
+            assert!(!s.keys[0].dirty);
+            if text.is_empty() {
+                assert!(s.status.is_empty());
+            } else {
+                assert!(s.status.starts_with("paste rejected:"));
+                assert!(!s.status.contains(text));
+            }
+        }
+
+        s.keys[0] = KeyInput::from_config(Some("é"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 1));
+        assert_eq!(s.keys[0].buf, "é", "the limit counts existing UTF-8 bytes");
+        assert!(!s.keys[0].dirty);
+        assert!(s.status.starts_with("paste rejected:"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 2));
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert!(
+            s.status.is_empty(),
+            "a valid paste clears its rejection feedback"
+        );
+        let cursor = s.keys[0].cursor;
+        handle_paste(&mut s, "x");
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert_eq!(s.keys[0].cursor, cursor);
+
+        s.keys[0] = KeyInput::default();
+        s.status = "save failed: fixture error".into();
+        handle_paste(&mut s, "test-key");
+        assert_eq!(s.status, "save failed: fixture error");
+    }
+
+    #[test]
+    fn paste_is_ignored_outside_key_fields_and_while_picker_is_open() {
+        let mut s = blank_state(VendorId::Anthropic);
+        for focus in [
+            Focus::Primary,
+            Focus::Vendor(0),
+            Focus::Account(0),
+            Focus::NotifyEnabled,
+            Focus::NotifyThreshold,
+            Focus::Save,
+            Focus::Key(usize::MAX),
+        ] {
+            s.focus = focus;
+            handle_paste(&mut s, "sqrc 12");
+        }
+        s.focus = Focus::Key(0);
+        s.picker = Some(PrimaryPicker::default());
+        handle_paste(&mut s, "test-key");
+        assert!(s.picker.is_some());
+        assert!(s.keys.iter().all(|key| key.buf.is_empty() && !key.dirty));
+        assert_eq!(s.primary, VendorId::Anthropic);
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.notify_enabled);
+        assert!(!s.notify_enabled_dirty);
+        assert_eq!(s.notify_threshold.buf, "97");
+        assert!(!s.notify_threshold.dirty);
+        assert!(s.status.is_empty());
+    }
+
+    #[test]
+    fn compact_settings_show_paste_rejection_without_hiding_key_or_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        let mut terminal = Terminal::new(TestBackend::new(85, 18)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered.iter().any(|line| line.contains("paste rejected:")),
+            "the rejection must be visible while editing the key"
+        );
+        assert!(
+            hits.iter()
+                .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0))))
+        );
+        let save_hint = |hits: &[(SettingsRow, Rect)]| {
+            hits.iter()
+                .find_map(|(row, rect)| {
+                    matches!(
+                        row,
+                        SettingsRow::HintKey(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    )
+                    .then_some(*rect)
+                })
+                .expect("the Save hint remains clickable")
+        };
+        let save_rect = save_hint(&hits);
+
+        // Moving deeper into the form keeps both the focused row and the
+        // warning visible. A valid paste removes the warning, not the footer.
+        let last_key = KEY_VENDORS.len() - 1;
+        state.focus = Focus::Key(last_key);
+        for has_warning in [true, false] {
+            if !has_warning {
+                handle_paste(&mut state, "test-key");
+            }
+            hits.clear();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert!(state.scroll > 0);
+            assert_eq!(save_hint(&hits), save_rect);
+            assert!(hits.iter().any(|(row, _)| {
+                matches!(row, SettingsRow::Focus(Focus::Key(i)) if *i == last_key)
+            }));
+            assert_eq!(
+                buffer_text(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("paste rejected:")),
+                has_warning
+            );
+        }
+    }
+
+    #[test]
+    fn status_never_takes_the_only_visible_body_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        for height in [1, 5] {
+            let mut terminal = Terminal::new(TestBackend::new(85, height)).unwrap();
+            let mut hits = Vec::new();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert_eq!(
+                hits.iter()
+                    .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0)))),
+                height > 1
+            );
+        }
+    }
+
+    #[test]
     fn ctrl_v_toggles_reveal_on_focused_key_field() {
         let mut s = blank_state(VendorId::Anthropic);
         let zi = key_index(VendorId::Zai);
@@ -3710,7 +4105,7 @@ enabled = true
     fn body_layout_positions_every_focusable_row_without_overlap() {
         let keys = 5;
         let vendors = 7;
-        let layout = body_layout(keys, vendors);
+        let layout = body_layout(keys, vendors, 0);
         // Credentials: header at 3, rows 4..9, blank 9.
         assert_eq!(layout.primary, 1);
         assert_eq!(layout.first_key, 4);
@@ -3739,7 +4134,7 @@ enabled = true
     #[test]
     fn focus_line_matches_the_body_layout_for_every_focus_variant() {
         let state = blank_state(VendorId::Anthropic);
-        let layout = body_layout(KEY_VENDORS.len(), state.vendors.len());
+        let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), 0);
         let cases = [
             (Focus::Primary, layout.primary),
             (Focus::Key(0), layout.first_key),
@@ -3901,6 +4296,35 @@ enabled = true
 
     /// The focused primary radio renders ◀ name ▶: those arrow cells become
     /// click targets that step the vendor radio both ways.
+    #[test]
+    fn narrow_settings_do_not_make_clipped_provider_switches_clickable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Vendor(0);
+        let mut terminal = Terminal::new(TestBackend::new(16, 12)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    &mut state,
+                    &Theme::default(),
+                    &mut hits,
+                )
+            })
+            .unwrap();
+        assert!(hits.iter().any(|(row, rect)| {
+            matches!(row, SettingsRow::Focus(Focus::Vendor(0))) && rect.width > 0
+        }));
+        assert!(
+            !hits
+                .iter()
+                .any(|(row, _)| { matches!(row, SettingsRow::Switch(Focus::Vendor(0), _, _)) })
+        );
+    }
+
     #[test]
     fn render_records_primary_arrow_cells_when_focused() {
         use ratatui::Terminal;
@@ -4112,5 +4536,305 @@ enabled = true
             lines.push(line.trim_end().to_string());
         }
         lines
+    }
+
+    // ─── Account switches (`[ui] hidden_accounts`) ──────────────────────────
+
+    const TWO_OPENAI_ACCOUNTS: &str = r#"# keep header
+[ui]
+primary = "openai"
+
+[anthropic]
+enabled = false
+
+[openai]
+enabled = true
+[[openai.accounts]]
+label = "work"
+codex_auth_path = "/nonexistent/work-auth.json"
+[[openai.accounts]]
+label = "personal"
+codex_auth_path = "/nonexistent/personal-auth.json"
+
+[zai]
+enabled = false
+
+[openrouter]
+enabled = false
+
+[commandcode]
+enabled = false
+"#;
+
+    /// A hermetic overlay state with the account rows of `cfg`.
+    fn state_with_accounts(cfg: &Config) -> SettingsState {
+        SettingsState::from_config_with(cfg, |_| false)
+            .with_account_rows(cfg, &crate::tui::app::all_tabs_from_config(cfg))
+    }
+
+    fn account_index(state: &SettingsState, id: &str) -> usize {
+        state
+            .accounts
+            .iter()
+            .position(|switch| switch.id == id)
+            .unwrap_or_else(|| panic!("no account row for {id} in {:?}", state.accounts))
+    }
+
+    #[test]
+    fn a_config_with_one_account_per_provider_has_no_account_rows() {
+        let state = state_with_accounts(&Config::default());
+        assert!(state.accounts.is_empty(), "{:?}", state.accounts);
+        // And the overlay is laid out exactly as before the section existed.
+        let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), 0);
+        assert_eq!(
+            layout.notify_enabled,
+            layout.first_vendor + state.vendors.len() + 2
+        );
+    }
+
+    #[test]
+    fn account_switch_hides_one_account_and_shows_it_again() {
+        let (_dir, path) = temp_config(Some(TWO_OPENAI_ACCOUNTS));
+        let cfg = Config::load_from(&path).unwrap();
+        let mut state = state_with_accounts(&cfg);
+        let ids: Vec<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["openai", "openai@work", "openai@personal"]);
+        assert!(state.accounts.iter().all(|a| a.enabled && !a.dirty));
+
+        let personal = account_index(&state, "openai@personal");
+        state.focus = Focus::Account(personal);
+        handle_key(&mut state, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(!state.accounts[personal].enabled);
+        save_to_path(&state, &path).unwrap();
+
+        let hidden = Config::load_from(&path).unwrap();
+        assert_eq!(hidden.ui.hidden_accounts, vec!["openai@personal"]);
+        // The account itself is still configured, credentials path included.
+        assert_eq!(hidden.openai.accounts.len(), 2);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep header"), "{raw}");
+        assert!(raw.contains("/nonexistent/personal-auth.json"), "{raw}");
+        // It is gone from the tab list, and still has its row in Settings.
+        assert!(!crate::tui::app::tabs_from_config(&hidden).contains(
+            &crate::tui::app::TabId::account_for(VendorId::Openai, "personal")
+        ));
+        let mut reopened = state_with_accounts(&hidden);
+        let personal = account_index(&reopened, "openai@personal");
+        assert!(!reopened.accounts[personal].enabled);
+
+        reopened.focus = Focus::Account(personal);
+        handle_key(&mut reopened, KeyCode::Right, KeyModifiers::NONE);
+        save_to_path(&reopened, &path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            TWO_OPENAI_ACCOUNTS,
+            "showing it again leaves the file as it was"
+        );
+    }
+
+    #[test]
+    fn an_untouched_account_row_writes_nothing_and_keeps_ids_it_does_not_list() {
+        let with_stale = TWO_OPENAI_ACCOUNTS.replace(
+            "primary = \"openai\"\n",
+            "primary = \"openai\"\nhidden_accounts = [\"antigravity@000000000001\"]\n",
+        );
+        let (_dir, path) = temp_config(Some(&with_stale));
+        let cfg = Config::load_from(&path).unwrap();
+        let mut state = state_with_accounts(&cfg);
+        // The listed id has no tab behind it; it still gets a row, by its id.
+        let stale = account_index(&state, "antigravity@000000000001");
+        assert_eq!(state.accounts[stale].label, "antigravity@000000000001");
+        assert!(!state.accounts[stale].enabled);
+
+        save_to_path(&state, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_stale);
+
+        // Hiding another account keeps the one already there.
+        let work = account_index(&state, "openai@work");
+        state.focus = Focus::Account(work);
+        handle_key(&mut state, KeyCode::Left, KeyModifiers::NONE);
+        save_to_path(&state, &path).unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().ui.hidden_accounts,
+            vec!["antigravity@000000000001", "openai@work"]
+        );
+    }
+
+    /// The list as a user lays it out by hand: one id per line, a note beside
+    /// each. `save_to_path` reaches the setter on every save, and the first
+    /// version rebuilt the list each time, which put it on one line and
+    /// dropped the notes.
+    const HAND_FORMATTED_HIDDEN_ACCOUNTS: &str = "hidden_accounts = [
+    \"antigravity@000000000001\", # old laptop
+    \"openai@personal\", # on holiday
+]
+";
+
+    fn two_openai_accounts_with_ui_line(line: &str) -> String {
+        TWO_OPENAI_ACCOUNTS.replace(
+            "primary = \"openai\"\n",
+            &format!("primary = \"openai\"\n{line}"),
+        )
+    }
+
+    #[test]
+    fn a_save_that_toggles_no_account_leaves_a_hand_formatted_list_byte_identical() {
+        for list in [HAND_FORMATTED_HIDDEN_ACCOUNTS, "hidden_accounts = []\n"] {
+            let original = two_openai_accounts_with_ui_line(list);
+            let (_dir, path) = temp_config(Some(&original));
+            let cfg = Config::load_from(&path).unwrap();
+
+            // The overlay, opened and saved with its account rows untouched.
+            save_to_path(&state_with_accounts(&cfg), &path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+            // `settings apply`: the JSON bridge the native frontends use
+            // builds its state without account rows.
+            let bridge = SettingsState::from_config_with(&cfg, |_| false);
+            assert!(bridge.accounts.is_empty());
+            save_to_path(&bridge, &path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn hiding_one_more_account_keeps_the_notes_beside_the_others() {
+        let original = two_openai_accounts_with_ui_line(HAND_FORMATTED_HIDDEN_ACCOUNTS);
+        let (_dir, path) = temp_config(Some(&original));
+        let cfg = Config::load_from(&path).unwrap();
+        let mut state = state_with_accounts(&cfg);
+
+        let work = account_index(&state, "openai@work");
+        state.focus = Focus::Account(work);
+        handle_key(&mut state, KeyCode::Char(' '), KeyModifiers::NONE);
+        save_to_path(&state, &path).unwrap();
+        let hidden = two_openai_accounts_with_ui_line(
+            "hidden_accounts = [
+    \"antigravity@000000000001\", # old laptop
+    \"openai@personal\", # on holiday
+    \"openai@work\",
+]
+",
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), hidden);
+
+        // Showing it again puts the file back as the user wrote it.
+        let mut reopened = state_with_accounts(&Config::load_from(&path).unwrap());
+        let work = account_index(&reopened, "openai@work");
+        assert!(!reopened.accounts[work].enabled);
+        reopened.focus = Focus::Account(work);
+        handle_key(&mut reopened, KeyCode::Char(' '), KeyModifiers::NONE);
+        save_to_path(&reopened, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn focus_ring_and_layout_include_the_account_rows() {
+        let n = 3;
+        let last_vendor = Focus::Vendor(PROVIDER_SWITCH_COUNT - 1);
+        assert_eq!(last_vendor.next(n), Focus::Account(0));
+        assert_eq!(Focus::Account(0).prev(n), last_vendor);
+        assert_eq!(Focus::Account(0).next(n), Focus::Account(1));
+        assert_eq!(Focus::Account(n - 1).next(n), Focus::NotifyEnabled);
+        assert_eq!(Focus::NotifyEnabled.prev(n), Focus::Account(n - 1));
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.accounts = (0..n)
+            .map(|i| AccountSwitch {
+                id: format!("openai@account-{i}"),
+                label: format!("Codex · account-{i}"),
+                enabled: true,
+                dirty: false,
+            })
+            .collect();
+        let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), n);
+        // Blank line and section header sit between the last provider and
+        // the first account, and between the last account and Notifications.
+        assert_eq!(
+            layout.first_account,
+            layout.first_vendor + state.vendors.len() + 2
+        );
+        assert_eq!(layout.notify_enabled, layout.first_account + n + 2);
+        for (focus, want) in [
+            (Focus::Account(0), layout.first_account),
+            (Focus::Account(n - 1), layout.first_account + n - 1),
+            (Focus::NotifyEnabled, layout.notify_enabled),
+            (Focus::Save, layout.save),
+        ] {
+            state.focus = focus;
+            assert_eq!(focus_line(&state), want, "{focus:?}");
+        }
+    }
+
+    /// The account rows are drawn where `body_layout` says, each with a switch
+    /// cell a click can toggle, and their values line up although the labels
+    /// differ in length.
+    #[test]
+    fn render_draws_the_accounts_section_with_aligned_switch_cells() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let theme = crate::theme::Theme::default();
+        let mut state = blank_state(VendorId::Anthropic);
+        state.accounts = ["Codex", "Codex · work", "Codex · personal"]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| AccountSwitch {
+                id: format!("openai@{i}"),
+                label: (*label).to_string(),
+                enabled: i != 2,
+                dirty: false,
+            })
+            .collect();
+        state.focus = Focus::Account(0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 90)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| render(f, f.area(), &mut state, &theme, &mut hits))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(screen.contains("Accounts"), "{screen}");
+        assert!(screen.contains("Codex · personal  off"), "{screen}");
+
+        let cells: Vec<Rect> = (0..3)
+            .map(|i| {
+                hits.iter()
+                    .find_map(|(row, rect)| match row {
+                        SettingsRow::Switch(Focus::Account(a), KeyCode::Char(' '), _)
+                            if *a == i =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("account {i} has no switch cell"))
+            })
+            .collect();
+        assert!(cells.iter().all(|cell| cell.x == cells[0].x), "{cells:?}");
+        assert_eq!(cells[1].y, cells[0].y + 1);
+        assert_eq!(cells[2].y, cells[1].y + 1);
+
+        // Without account rows the section is not drawn at all.
+        let mut plain = blank_state(VendorId::Anthropic);
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| render(f, f.area(), &mut plain, &theme, &mut hits))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(!screen.contains("Accounts"), "{screen}");
     }
 }

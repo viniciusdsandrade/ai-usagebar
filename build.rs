@@ -1,10 +1,21 @@
-//! Build the tray WebView (Vite) before compiling the Windows/macOS host.
+//! Build the tray WebView (Vite) before compiling a supported host:
+//! Windows, macOS, or Linux with the opt-in `linux-tray` feature.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let linux_tray = std::env::var_os("CARGO_FEATURE_LINUX_TRAY").is_some();
+    if !(os == "windows" || os == "macos" || (os == "linux" && linux_tray)) {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
+    // Cargo may reuse this compiled script from another checkout.
+    let manifest = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
+    );
     let popover = manifest.join("windows").join("popover");
     println!("cargo:rerun-if-changed={}", popover.join("src").display());
     println!(
@@ -39,11 +50,6 @@ fn main() {
         "cargo:rerun-if-changed={}",
         popover.join("dist").join("popover.css").display()
     );
-
-    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if os != "windows" && os != "macos" {
-        return;
-    }
 
     if npm_available() {
         ensure_deps(&popover);

@@ -15,18 +15,19 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use ai_usagebar::config::Config;
+use ai_usagebar::config::{Config, RuntimeConfig};
 use ai_usagebar::tui::app::{
     ANTHROPIC_REFRESH_STAGGER, App, FooterAction, Freshness, REFRESH_INTERVAL, TabId, TabState,
-    refresh_one, refresh_stagger, tabs_with_desktop,
+    all_tabs_with_desktop, refresh_one_with_config, refresh_stagger, tabs_with_desktop,
 };
+use ai_usagebar::tui::style::active_theme;
 use ai_usagebar::tui::view::draw;
 use ai_usagebar::vendor::HTTP_CLIENT_TIMEOUT;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -104,21 +105,23 @@ where
 async fn run() -> io::Result<()> {
     // Report a broken config instead of silently starting on defaults, and do
     // it before raw mode so the message is actually readable.
-    let mut config = Config::load().map_err(|e| {
+    let mut config = RuntimeConfig::load().map_err(|e| {
         io::Error::other(format!(
             "{} could not be loaded: {e}\n\
              Fix the file (or move it aside) and try again.",
             ai_usagebar::config::config_path_hint()
         ))
     })?;
-    let tabs = tabs_with_desktop(&config);
-    if tabs.is_empty() {
+    // Checked before `[ui] hidden_accounts` applies: with every account hidden
+    // the TUI still opens, because its Settings is where one is shown again.
+    if all_tabs_with_desktop(&config).is_empty() {
         eprintln!(
             "No vendors are enabled in {}. Exiting.",
             ai_usagebar::config::config_path_hint()
         );
         return Ok(());
     }
+    let tabs = tabs_with_desktop(&config);
 
     let client = Client::builder()
         .timeout(HTTP_CLIENT_TIMEOUT)
@@ -127,6 +130,7 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     let mut app = App::new_with_primary(tabs, config.ui.primary);
+    app.anthropic_default_label = config.anthropic.resolved_default_label();
     app.context_enabled = config.context.enabled;
     app.overview_vendors = config.ui.overview_vendors.clone();
     app.vendor_box = config.ui.vendor_box();
@@ -153,6 +157,8 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(e);
         }
+        // Older Windows consoles may not support this optional terminal mode.
+        let _ = execute!(stdout, EnableBracketedPaste);
         Ok(Self)
     }
 }
@@ -161,6 +167,8 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Best-effort: we are often unwinding, so there is nowhere to report.
         let mut stdout = io::stdout();
+        // Keep this separate so unsupported paste mode cannot skip cleanup.
+        let _ = execute!(stdout, DisableBracketedPaste);
         let _ = execute!(
             stdout,
             LeaveAlternateScreen,
@@ -202,6 +210,14 @@ fn config_stamp() -> Option<ConfigStamp> {
     })
 }
 
+/// What a background tab refresh reports, each tagged with the tab generation
+/// it was started for. The usage reading and the provider's status page are
+/// separate requests and report separately, so neither waits for the other.
+enum RefreshEvent {
+    State(u64, TabId, TabState),
+    Incident(u64, TabId, Option<ai_usagebar::incident::IncidentBanner>),
+}
+
 /// Re-read `config.toml` into `config` and rebuild everything the TUI derives
 /// from it — the tab set (vendor + `[[anthropic.accounts]]` changes), the
 /// overview vendor list, the context toggle — then re-fetch every tab. Returns
@@ -214,18 +230,19 @@ fn config_stamp() -> Option<ConfigStamp> {
 /// from where they were browsing would be rude.
 fn reload_config(
     app: &mut App,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
     client: &Client,
-    tx: &mpsc::UnboundedSender<(u64, TabId, TabState)>,
+    tx: &mpsc::UnboundedSender<RefreshEvent>,
     reselect_primary: bool,
 ) -> bool {
-    let Ok(reloaded) = Config::load() else {
+    let Ok(reloaded) = RuntimeConfig::load() else {
         return false;
     };
     *config = reloaded;
     app.context_enabled = config.context.enabled;
     app.overview_vendors = config.ui.overview_vendors.clone();
     app.vendor_box = config.ui.vendor_box();
+    app.anthropic_default_label = config.anthropic.resolved_default_label();
     app.set_tabs(tabs_with_desktop(config));
     if reselect_primary {
         app.select_primary(config.ui.primary);
@@ -238,13 +255,13 @@ async fn event_loop<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     client: &Client,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
 ) -> io::Result<()>
 where
     io::Error: From<B::Error>,
 {
     // Kick off initial fetches for every vendor in parallel.
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, TabId, TabState)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<RefreshEvent>();
     let (context_tx, mut context_rx) = mpsc::unbounded_channel::<(
         u64,
         std::result::Result<ai_usagebar::context::ContextScan, String>,
@@ -270,6 +287,11 @@ where
                 Ok(Event::Key(k)) => {
                     if input_tx.send(InputEvent::Key(k)).is_err() {
                         return; // receiver gone: the TUI is shutting down.
+                    }
+                }
+                Ok(Event::Paste(text)) => {
+                    if input_tx.send(InputEvent::Paste(text)).is_err() {
+                        return;
                     }
                 }
                 Ok(Event::Mouse(m)) => {
@@ -307,9 +329,14 @@ where
         tokio::select! {
             biased;
             // Snapshot results from background tasks.
-            Some((generation, tab, state)) = rx.recv() => {
-                app.apply_refresh(generation, &tab, state);
-            }
+            Some(event) = rx.recv() => match event {
+                RefreshEvent::State(generation, tab, state) => {
+                    app.apply_refresh(generation, &tab, state);
+                }
+                RefreshEvent::Incident(generation, tab, incident) => {
+                    app.set_incident(generation, &tab, incident);
+                }
+            },
             // Local transcript scans carry their own generation so a slow
             // pre-`r` result cannot replace a newer scan.
             Some((generation, result)) = context_rx.recv() => {
@@ -324,6 +351,7 @@ where
             // Hot-reload config.toml when it changes on disk (external editor,
             // `ai-usagebar account add`, etc.), preserving the current tab.
             _ = config_poll.tick() => {
+                app.theme = active_theme();
                 let now = config_stamp();
                 if now != last_config_stamp
                     && reload_config(app, config, client, &tx, false)
@@ -339,6 +367,10 @@ where
                     return Ok(()); // reader thread ended: stdin closed.
                 };
                 let k = match input {
+                    InputEvent::Paste(text) => {
+                        handle_paste(app, &text);
+                        continue;
+                    }
                     InputEvent::Resize { cols, rows } => {
                         // Prefer resize() over clear(): clear() snapshots the
                         // cursor via DSR (\x1b[6n) and can hang/fail when the
@@ -394,12 +426,9 @@ where
                         continue;
                     }
                     // Context overlay consumes all keys while open.
-                    if app.context.is_some() {
+                    if let Some(context) = app.context.as_mut() {
                         use ai_usagebar::tui::context::{Action as CAction, handle_key as chandle};
-                        let action = {
-                            let context = app.context.as_mut().expect("checked above");
-                            chandle(context, k.code, k.modifiers)
-                        };
+                        let action = chandle(context, k.code, k.modifiers);
                         match action {
                             CAction::Continue => {}
                             CAction::Close => app.context = None,
@@ -470,8 +499,18 @@ where
 /// Crossterm events the dedicated reader thread forwards into the async loop.
 enum InputEvent {
     Key(event::KeyEvent),
+    Paste(String),
     Mouse(event::MouseEvent),
     Resize { cols: u16, rows: u16 },
+}
+
+/// A paste is text for the focused credential field, never dashboard shortcuts.
+fn handle_paste(app: &mut App, text: &str) {
+    if app.context.is_none()
+        && let Some(settings) = app.settings.as_mut()
+    {
+        ai_usagebar::tui::settings::handle_paste(settings, text);
+    }
 }
 
 /// An effect requested by a click after it has been hit-tested against the
@@ -513,8 +552,8 @@ fn spawn_context_scan(
 fn spawn_all(
     app: &mut App,
     client: &Client,
-    config: &Config,
-    tx: &mpsc::UnboundedSender<(u64, TabId, TabState)>,
+    config: &RuntimeConfig,
+    tx: &mpsc::UnboundedSender<RefreshEvent>,
 ) {
     let tabs = app.tabs_meta.clone();
     // Space out the Anthropic tabs so several accounts don't burst the shared
@@ -529,8 +568,8 @@ fn spawn_one(
     app: &mut App,
     tab: TabId,
     client: &Client,
-    config: &Config,
-    tx: &mpsc::UnboundedSender<(u64, TabId, TabState)>,
+    config: &RuntimeConfig,
+    tx: &mpsc::UnboundedSender<RefreshEvent>,
     delay: Duration,
 ) {
     if !app.begin_refresh(&tab) {
@@ -544,16 +583,29 @@ fn spawn_one(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let state = refresh_one(&client, &cfg, &tab, Freshness::Cached).await;
-        let _ = tx.send((generation, tab, state));
+        // Each result is sent as it arrives: a slow status page must not hold
+        // back the usage reading it sits beside.
+        let usage = async {
+            let state = refresh_one_with_config(&client, &cfg, &tab, Freshness::Cached).await;
+            let _ = tx.send(RefreshEvent::State(generation, tab.clone(), state));
+        };
+        let status = async {
+            let incident = if cfg.ui.provider_status() {
+                ai_usagebar::incident::fetch_for_tab(&client, &tab).await
+            } else {
+                None
+            };
+            let _ = tx.send(RefreshEvent::Incident(generation, tab.clone(), incident));
+        };
+        tokio::join!(usage, status);
     });
 }
 
 fn refresh_active(
     app: &mut App,
     client: &Client,
-    config: &Config,
-    tx: &mpsc::UnboundedSender<(u64, TabId, TabState)>,
+    config: &RuntimeConfig,
+    tx: &mpsc::UnboundedSender<RefreshEvent>,
 ) {
     if app.overview {
         // No single active tab on the Overview — refresh all.
@@ -568,7 +620,12 @@ fn open_settings(app: &mut App, config: &Config) {
     // Prefer the file (it may have changed on disk), but fall back to the
     // config in memory rather than to defaults.
     let cfg = ai_usagebar::config::Config::load().unwrap_or_else(|_| config.clone());
-    app.settings = Some(ai_usagebar::tui::settings::SettingsState::from_config(&cfg));
+    // The account rows come from the list before `[ui] hidden_accounts`
+    // applies, so an account that is off can be turned on from here.
+    app.settings = Some(
+        ai_usagebar::tui::settings::SettingsState::from_config(&cfg)
+            .with_account_rows(&cfg, &all_tabs_with_desktop(&cfg)),
+    );
 }
 
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
@@ -703,9 +760,9 @@ fn handle_mouse(app: &mut App, m: &event::MouseEvent) -> Option<MouseAction> {
 fn apply_settings_action(
     action: ai_usagebar::tui::settings::Action,
     app: &mut App,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
     client: &Client,
-    tx: &mpsc::UnboundedSender<(u64, TabId, TabState)>,
+    tx: &mpsc::UnboundedSender<RefreshEvent>,
     last_config_stamp: &mut Option<ConfigStamp>,
 ) -> bool {
     use ai_usagebar::tui::settings::Action as SAction;
@@ -771,6 +828,7 @@ mod tests {
                     dirty: false,
                 })
                 .collect(),
+            accounts: Vec::new(),
             notify_enabled: true,
             notify_enabled_dirty: false,
             notify_threshold: KeyInput::from_config(Some("97")),
@@ -896,7 +954,17 @@ mod tests {
         ] {
             let rows = provider_row_positions(&terminal, label);
             assert_eq!(rows.len(), 1, "{label} must render exactly once");
-            let _ = handle_mouse(&mut app, &click_at(30, rows[0]));
+            let buffer = terminal.backend().buffer();
+            let row = rows[0];
+            let column = (buffer.area.left()..buffer.area.right())
+                .find(|&x| {
+                    label.chars().enumerate().all(|(offset, ch)| {
+                        let col = x + offset as u16;
+                        col < buffer.area.right() && buffer[(col, row)].symbol() == ch.to_string()
+                    })
+                })
+                .expect("provider label must be visible");
+            let _ = handle_mouse(&mut app, &click_at(column, row));
             assert_eq!(
                 app.settings.as_ref().unwrap().focus,
                 SFocus::Vendor(expected),
@@ -1033,6 +1101,112 @@ mod tests {
         let state = app.settings.as_ref().unwrap();
         assert_eq!(state.focus, SFocus::Vendor(moon));
         assert!(state.vendors[moon].enabled, "own switch click toggles");
+    }
+
+    /// Settings state with three account rows (`[ui] hidden_accounts`), the
+    /// last one focused so the body scrolls the whole section into view.
+    fn settings_focused_on_last_account() -> App {
+        use ai_usagebar::tui::settings::{AccountSwitch, Focus as SFocus};
+
+        let mut app = settings_focused_on_provider(0);
+        let state = app.settings.as_mut().unwrap();
+        state.accounts = ["Codex", "Codex · work", "Codex · personal"]
+            .iter()
+            .map(|label| AccountSwitch {
+                id: format!("openai@{label}"),
+                label: (*label).to_string(),
+                enabled: true,
+                dirty: false,
+            })
+            .collect();
+        state.focus = SFocus::Account(2);
+        app
+    }
+
+    /// Rect of a recorded account row target: its on/off cell when `switch`,
+    /// the whole row (label included) otherwise.
+    fn account_rect_of(app: &App, i: usize, switch: bool) -> ratatui::layout::Rect {
+        use ai_usagebar::tui::settings::{Focus as SFocus, SettingsRow};
+
+        app.hit
+            .borrow()
+            .settings_rows
+            .iter()
+            .find_map(|(row, rect)| match row {
+                SettingsRow::Switch(SFocus::Account(a), _, _) if switch && *a == i => Some(*rect),
+                SettingsRow::Focus(SFocus::Account(a)) if !switch && *a == i => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("account {i} has no hit target (switch = {switch})"))
+    }
+
+    /// The account rows take clicks the way the provider rows do: the label
+    /// focuses, the on/off cell toggles in place, and the focused row's own
+    /// cell toggles too.
+    #[test]
+    fn clicking_an_account_switch_cell_toggles_it_and_the_label_only_focuses() {
+        use ai_usagebar::tui::settings::Focus as SFocus;
+        use ai_usagebar::tui::view::draw as draw_view;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = settings_focused_on_last_account();
+        let mut terminal = Terminal::new(TestBackend::new(160, 70)).unwrap();
+        terminal.draw(|f| draw_view(f, &mut app)).unwrap();
+
+        // Clicking the LABEL of an unfocused account only focuses it.
+        let row = account_rect_of(&app, 0, false);
+        let _ = handle_mouse(&mut app, &click_at(row.x + 4, row.y));
+        let state = app.settings.as_ref().unwrap();
+        assert_eq!(state.focus, SFocus::Account(0));
+        assert!(state.accounts[0].enabled, "label click must not toggle");
+        assert!(!state.accounts[0].dirty);
+
+        terminal.draw(|f| draw_view(f, &mut app)).unwrap();
+
+        // Clicking the on/off cell of another row toggles that row in place.
+        let cell = account_rect_of(&app, 1, true);
+        let _ = handle_mouse(&mut app, &click_at(cell.x + 1, cell.y));
+        let state = app.settings.as_ref().unwrap();
+        assert_eq!(state.focus, SFocus::Account(1));
+        assert!(!state.accounts[1].enabled, "switch click toggles");
+        assert!(state.accounts[1].dirty);
+        assert!(state.accounts[0].enabled && state.accounts[2].enabled);
+
+        terminal.draw(|f| draw_view(f, &mut app)).unwrap();
+
+        // The focused row's own cell toggles it back.
+        let own = account_rect_of(&app, 1, true);
+        let _ = handle_mouse(&mut app, &click_at(own.x + 1, own.y));
+        let state = app.settings.as_ref().unwrap();
+        assert_eq!(state.focus, SFocus::Account(1));
+        assert!(state.accounts[1].enabled, "own switch click toggles");
+    }
+
+    /// On a terminal too short for the whole overlay the body scrolls, and a
+    /// click must land on the account row the user sees.
+    #[test]
+    fn clicking_an_account_selects_the_row_the_user_sees_while_scrolled() {
+        use ai_usagebar::tui::settings::Focus as SFocus;
+        use ai_usagebar::tui::view::draw as draw_view;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = settings_focused_on_last_account();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| draw_view(f, &mut app)).unwrap();
+        assert!(
+            app.settings.as_ref().unwrap().scroll > 0,
+            "body must scroll"
+        );
+
+        // Where the row is drawn is where its target must be.
+        let rows = provider_row_positions(&terminal, "Codex · work");
+        assert_eq!(rows.len(), 1, "the row must render exactly once");
+        let target = account_rect_of(&app, 1, false);
+        assert_eq!(target.y, rows[0]);
+        let _ = handle_mouse(&mut app, &click_at(target.x + 4, rows[0]));
+        assert_eq!(app.settings.as_ref().unwrap().focus, SFocus::Account(1));
     }
 
     /// A long provider name ("GitHub Copilot" is 14 columns) pushes the value
@@ -1346,6 +1520,31 @@ mod tests {
                 Some(MouseAction::Footer(action)) if action == expected
             ));
         }
+    }
+
+    #[test]
+    fn paste_only_reaches_settings_without_a_context_overlay() {
+        let mut app = settings_focused_on_provider(0);
+        app.settings.as_mut().unwrap().focus = ai_usagebar::tui::settings::Focus::Key(0);
+        handle_paste(&mut app, "test-key");
+        assert_eq!(app.settings.as_ref().unwrap().keys[0].buf, "test-key");
+        assert!(!app.settings.as_ref().unwrap().keys[0].revealed);
+        app.context = Some(ai_usagebar::tui::context::ContextState::new(
+            ai_usagebar::config::ContextLayout::Split,
+        ));
+        handle_paste(&mut app, "sqrc");
+        assert_eq!(app.settings.as_ref().unwrap().keys[0].buf, "test-key");
+        assert!(app.context.is_some());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn paste_on_dashboard_never_acts_as_shortcuts() {
+        let mut app = app_with_two();
+        handle_paste(&mut app, "sqrc\u{3}\u{13}");
+        assert!(app.settings.is_none());
+        assert!(app.context.is_none());
+        assert!(!app.quit);
     }
 
     #[test]

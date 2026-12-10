@@ -1,5 +1,569 @@
 ## [Unreleased]
 
+### Added
+
+- **`scale` for `[[custom]]` providers.** A metric or text row can multiply the
+  numbers it shows, so an API that reports cents or a percentage as a fraction
+  shows the right figure. On a `used`/`limit` metric the percentage still comes
+  from the numbers as sent. Changing `scale` refetches instead of showing a
+  cached reading in the old units. Rows without it are unchanged (#714).
+
+- DeepSeek accepts a persistent `[deepseek] currency` preference for the default
+  and all named accounts. Explicit config takes precedence over
+  `DEEPSEEK_CURRENCY`; without either, automatic USD-first selection is unchanged
+  (#741).
+
+### Changed
+
+- Update `ctrlc`, `getrandom`, `windows-sys`, `global-hotkey`, and `sha2`,
+  and refresh the pinned release-build actions (#743–#749).
+- Replace the yanked Serde 1.0.229 packages with 1.0.230.
+
+## [1.58.0] — 2026-12-07
+
+### Added
+
+- On macOS, with the popover focused, Cmd+, opens Settings and Cmd+1 to Cmd+9
+  select the Nth provider tab of the Native dashboard. The Options menu and the
+  tab tooltips show the keys. A Global Shortcut set to the same keys wins.
+
+- Set `DEEPSEEK_CURRENCY=CNY` or `USD` to choose the DeepSeek balance
+  currency explicitly. When unset, DeepSeek still prefers USD and falls
+  back to CNY (#740).
+
+- **The GNOME desktop widget can sit on any monitor and list every provider.**
+  A Monitor setting places it on the n-th monitor (0 keeps the primary, and an
+  absent monitor falls back to it). Layout → List stacks the chosen providers
+  instead of showing tabs; when they do not fit the monitor's height, the card
+  stops there and the list scrolls under the first header.
+
+### Fixed
+
+- The legacy macOS menu bar honors scalar config preferences, including
+  `show_default_account`, when TOML section headers have trailing comments
+  or the file uses Windows (CRLF) line endings.
+
+- `cargo binstall` selects macOS release archives on Macs. The CLI and TUI
+  installation instructions also select the binaries shipped in the Linux
+  archives.
+
+- **SuperGrok selects a current first-party Grok Build login.** Direct
+  billing calls ignore other tools' sign-ins and keep supporting Grok
+  Build's documented older login record. If neither first-party record is
+  available, ai-usagebar still tries the CLI's billing extension (#735).
+
+- Droid, Grok Bot and Model Studio honor rate limits when the cached reading
+  belongs to a previous login. Polls no longer extend the 429 cooldown after
+  switching accounts; usable readings still appear as stale.
+
+- **Synthetic, DeepRelay, Experiential Labs, MartLLM and Ollama keep cached
+  readings tied to the API key.** Replacing the key no longer displays the
+  previous key's reading, either fresh or as the stale fallback while the new
+  key fails. Failures with the same key still retain their last good reading,
+  marked stale. Readings cached before this change are fetched again once,
+  after any active rate-limit timer. A new key does not inherit the old key's
+  known rate-limit timer, and an unreadable Ollama cache no longer bypasses an
+  active one (#738).
+
+### Security
+
+- Require `serde_json` 1.0.157 or later for fixes to raw JSON validation
+  and stack exhaustion when parsing untrusted JSON
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)).
+
+## [1.57.2] — 2026-12-04
+
+### Fixed
+
+- The tray key-check regression waits for the first mock fetch to start
+  before reading its temporary config, avoiding Windows timing failures.
+
+- Tray builds resolve the popover directory from the current Cargo invocation
+  when a compiled build script is reused across checkouts sharing a target
+  directory, instead of building or watching assets in the previous checkout.
+
+- Codex reset countdowns no longer move forward when cached usage reports only
+  `reset_after_seconds`. Relative deadlines use the cached reading's timestamp
+  across session, weekly, code-review, and named limits, including stale fallback
+  and rate-limit backoff; explicit `reset_at` timestamps keep their priority.
+
+- The TUI accepts bracketed terminal pastes in focused API-key fields instead
+  of dropping them. Pasted text cannot trigger dashboard shortcuts or settings
+  actions. Invalid or oversized pastes leave the field unchanged and show why.
+
+- **DeepSeek, Z.AI, DeepInfra, Kilo, Novita, Moonshot and Lyceum keep cached
+  readings tied to the resolved API key.** Replacing the default key or a
+  named account's key no longer displays the previous key's reading, either
+  fresh or as the stale fallback while the new key fails. Failures with the
+  same key still retain their last good reading, marked stale. Readings cached
+  before this change are fetched again once. A new key does not inherit
+  the old key's known rate-limit timer (#728).
+
+## [1.57.1] — 2026-12-03
+
+### Changed
+
+- Update Clap to 4.6.10, rmcp to 3.12.1, and Wry to 0.57.4. Update the
+  pinned release action used to install `cross` (#715–#718).
+
+### Fixed
+
+- The macOS Swift test runner isolates the harness's home and runtime
+  environment, so local account preferences no longer make its tests fail.
+
+- Saving or enabling a provider in the macOS TUI no longer runs an unsupported
+  Waybar refresh signal. Best-effort Waybar refresh failures stay silent
+  instead of overwriting the terminal UI.
+
+- **Antigravity: untouched buckets with epoch-0 reset times no longer break
+  caching or stale fallback.** When a bucket is at 100% remaining, `agy` emits
+  `"1970-01-01T00:00:00Z"` (and `reset_in_seconds: 0` in the status line), which
+  made `expired_window` reject every cached `usage.json` as already rolled over
+  and turn transient `agy` failures into `oauth_fallback is disabled` errors for
+  the full cooldown. Non-positive reset timestamps now parse as unreported,
+  including in existing cached readings (#712).
+
+- The TUI keeps readings visible during refresh, but shows the provider error
+  when the provider no longer considers those readings usable (#720).
+
+- **OpenRouter keeps cached balances and usage tied to the resolved API key.**
+  Replacing the default key or a named account's key no longer displays the
+  previous key's reading or inherits its known rate-limit backoff. Failures
+  with the same key still retain its last good reading, marked stale.
+  Changing or removing the optional management key stops showing its
+  previously cached recent models (#721).
+
+- GNOME menus and the desktop widget label cached provider results. Menus say
+  when they last checked for usage rather than implying the data was refreshed
+  (#719).
+
+## [1.57.0] — 2026-12-02
+
+### Added
+
+- **The TUI follows live Omarchy palette changes.** It reloads the palette
+  while open, including in Settings, without launching a theme helper (#707).
+
+### Changed
+
+- Compact TUI layouts keep the active provider visible. Metric values sit
+  beside their labels, and Settings shows the current scroll position (#707).
+
+- Update the transitive `pin-project-lite` dependency to 0.2.19 to replace
+  the yanked 0.2.17 release.
+
+### Fixed
+
+- **The macOS tray can find Homebrew's GitHub CLI.** When `gh` is missing
+  from the app's `PATH`, Copilot tries the standard Homebrew locations.
+  An explicit `[copilot] gh_binary` still pins the only executable tried
+  (#708).
+
+- **macOS: the System theme follows the OS again after Light or Dark (#709).**
+  Picking an explicit theme pinned the popover window's appearance, and the
+  page then read that pin back as the OS preference, so switching to System
+  kept the last choice. System now unpins the window.
+
+- **Linux tray: System follows the desktop theme again after a manual choice.**
+  The popover no longer feeds its own color preference back into GTK when
+  switching from Light or Dark to System.
+
+- **Command Code monthly spend no longer shrinks when you hold extra credits.**
+  Purchased and free credits were counted as unspent plan allowance, so $5 of
+  purchased credit hid $5 of monthly use. Only the plan's own monthly balance
+  is compared with its allowance now; the credit balance still sums every pool.
+  When the service omits the monthly balance, the monthly window is unavailable
+  rather than shown as fully spent (#711).
+
+## [1.56.0] — 2026-12-01
+
+### Added
+
+- **KDE plasmoid in Brazilian Portuguese.** The settings, popup controls, and
+  status messages follow Plasma's language. Install GNU gettext before
+  building the plasmoid to include translations.
+
+- **XFCE panel frontend** (`xfce/`). `ai-usagebar-genmon` adapts the widget's
+  JSON output to the Generic Monitor plugin: the panel shows the widget
+  label and a monospace tooltip, and can open the TUI on click. The installer
+  copies the adapter only; add the monitor in the XFCE panel's settings.
+
+- **GNOME: an optional desktop widget.** The GNOME Shell 45–51 extension can
+  show usage on the desktop of the primary monitor, with the click menu's
+  provider tabs, header and metric rows in a denser card. Off by default; the
+  corner, margins, providers and detail rows are set in preferences.
+
+### Changed
+
+- **Antigravity's direct Google Cloud Code OAuth fallback is now opt-in
+  (`[antigravity] oauth_fallback`, default `false`).** By default, Antigravity
+  quota collection uses only local/official sources (status line, loopback
+  `language_server` RPC, and `agy -p "/quota"`), never sending direct OAuth
+  requests to `cloudcode-pa.googleapis.com` (including plan lookups) or
+  refreshing Google OAuth tokens. When no local source answers, the last cached
+  reading is kept stale if available. The legacy fallback remains opt-in for
+  users whose agreement with Google permits direct access. Named status-line
+  accounts never make direct Cloud Code calls, including plan lookups.
+
+### Fixed
+
+- **macOS menu bar honors `[openai] show_default_account`.** The setting
+  arrived with Codex account switching (#246), but the menu bar kept listing
+  the unnamed Codex entry beside the named ones. After a switch that entry is
+  the active login, so it appeared twice in the provider menu and the vendor
+  cycle, and Overview fetched it twice. With named accounts and the setting at
+  `false`, the entry is now left out, as in the TUI and the report (#697).
+
+- **The documented macOS config file is the one the binary reads.** On macOS
+  the default config is `~/Library/Application Support/ai-usagebar/config.toml`,
+  but the README and `docs/configuration.md` named only
+  `~/.config/ai-usagebar/config.toml`, which is read only when the Application
+  Support file does not exist. They now give both paths and the fallback, and
+  `DEVELOPMENT.md` no longer says the `~/.config` file wins when both exist.
+
+- **An open status-page incident declared with no impact no longer marks its
+  provider as degraded.** Statuspage draws an incident whose impact is `none`
+  in black, and the provider status mark ranked it like `minor`. An open
+  incident naming one of the provider's components while that component
+  stayed operational therefore coloured the provider yellow
+  (`degraded_performance`). Such an incident now adds no mark, and a
+  component the page flags still marks the provider (#704).
+
+## [1.55.2] — 2026-11-27
+
+### Fixed
+
+- **`account switch` no longer deletes a Claude login when one person has two
+  organizations.** One account signed into two organizations, such as a
+  personal plan and a team seat, has one account uuid and two logins. With
+  both managed as labels, the live login resolved to whichever label came
+  first, so switching to that label deleted its only stored credential as a
+  duplicate, and a switch could save the live credential over the other
+  label's own. A login is now matched by its account and its organization
+  (#694).
+
+- **Claude context sessions keep their reading after a usage-limit notice.**
+  Claude Code writes its own notices (a usage limit, an API error, "No
+  response requested.") as assistant records from the model `<synthetic>`,
+  with all-zero usage. The context reader took them as the latest response,
+  so a session that had just hit its limit read 0 tokens, with the model
+  `<synthetic>`, in the TUI overlay and in the `usage` Sessions group. They
+  are now skipped (#692).
+
+## [1.55.1] — 2026-11-26
+
+### Fixed
+
+- **`usage --json --trend` draws Claude's trend line.** The trend history
+  told windows apart by their exact reset instant, and Anthropic reports the
+  same window's reset a fraction of a second apart on each fetch. Every
+  refetch therefore started a new series, so the sparkline never appeared
+  or stayed flat. A series now starts over only when the reset moves by more
+  than the tolerance notifications already allow for this jitter (#682).
+
+- **macOS tray popover inputs now respond to `Cmd+V` and other standard Edit
+  shortcuts.** `ai-usagebar-tray` runs as an accessory app and previously left
+  `NSApplication.mainMenu` unset, so `WKWebView` dropped `Cmd+V`, `Cmd+C`,
+  `Cmd+X`, `Cmd+A`, and `Cmd+Z` in text inputs such as the Add API Key dialog.
+  The macOS host now registers a minimal main menu with an Edit submenu (while
+  remaining an accessory app with no Dock icon or visible menu bar) (#685).
+
+## [1.55.0] — 2026-11-24
+
+### Added
+
+- **Command Code mark.** Added the official Command Code logo to the Omarchy
+  icon set (`omarchy/icons/commandcode.svg`) and wired it into `Model.js`, so
+  the bar and panel show the mark instead of the `cmc` short-name fallback
+  (#679).
+
+- **Homebrew cask for macOS.** Install AI Usage.app and its CLI and TUI on
+  Apple Silicon or Intel from `akitaonrails/tap/ai-usagebar` once the cask is
+  published. Its bundle is signed and notarized, and Homebrew owns upgrades
+  with `brew upgrade --cask ai-usagebar` (#622).
+
+### Fixed
+
+- **macOS:** a second click on the menu-bar icon closes the tray popover
+  instead of reopening it. The press closed the popover, then the icon's
+  mouse-up opened it again. The macOS host now swallows that mouse-up the way
+  the Windows host already did (#680).
+
+## [1.54.0] — 2026-11-23
+
+### Added
+
+- **Pace forecasts and trend sparklines in `usage --json`.** Active, fixed
+  quota windows with an exact duration can report `elapsed_percent` and
+  `projected_percent`. Optional `--trend` records bounded local samples and
+  adds `spark` and `spark_points`. The GNOME menus show them while open
+  without adding a background poller (#674).
+
+### Fixed
+
+- **The Linux tray popover opens beside the bar on a rotated monitor.** On
+  Hyprland, `hyprctl monitors` reports a monitor's width and height before
+  its rotation, and popover placement used them as they came. On a monitor
+  turned to portrait (`transform` 1, 3, 5 or 7), a click on a bar along its
+  bottom edge opened the popover on another monitor, and a click near its
+  right edge placed the popover past that edge. Placement now swaps width
+  and height for those transforms, as Hyprland's own layout does (#677).
+
+- **Antigravity status-line sessions launched through the Linux `agy` symlink
+  now appear.** The Linux process reader recognizes the `antigravity` binary
+  when the process name is exactly `agy`; a direct `antigravity` process
+  remains distinct (#675).
+
+- **Antigravity:** an auxiliary listener's bare `401 unauthorized` no longer
+  blocks fallback to `agy` quota or the saved session when the same process's
+  RPC listener confirms it requires an unavailable CSRF token. Other
+  authentication rejections still surface (#673).
+
+### Security
+
+- Updated the tray's locked `cookie` dependency to the patched release for
+  RUSTSEC-2026-0594.
+
+## [1.53.0] — 2026-11-22
+
+### Added
+
+- **`get_usage` can answer in CSV.** The MCP tool takes an optional
+  `format`: `json` (the default, unchanged) or `csv`, which returns
+  `id,label,percent,reset_at,severity,note` text with one row per gauge,
+  resets in UTC to the minute, and a short note for stale readings,
+  unavailable models and banked reset credits, leaving out error bodies. An
+  agent that checks quota every turn reads a fraction of the tokens; failures
+  still return the usual tool error.
+
+- **Experiential Labs wallet and daily allowance.** Enable `[explabs]` and set
+  `EXPLABS_API_KEY`. The credits endpoint supplies the prepaid USD balance and,
+  when available, the shared Free core token pool or paid daily included credits.
+  No quota is inferred from recent requests (#585).
+
+- **Fireworks month-to-date cost.** Set `[fireworks] account_id` and
+  `FIREWORKS_API_KEY`, then enable the provider. AI Usage shows rated USD
+  cost for the current UTC month from Fireworks' billing summary. This is
+  cost, including usage covered by credits, rather than a balance or quota
+  percentage (#572).
+
+- **MartLLM prepaid wallet.** Enable `[martllm]` and set `MARTLLM_API_KEY`
+  to show the USD balance available for new requests, with total and held
+  funds in the details when requests are in flight (#610).
+
+- **GNOME Shell 42–44 support through a legacy frontend.** GNOME 42–44 load
+  extensions through the legacy importer, so they cannot run the ES-module
+  extension used by 45–51. `gnome-extension-legacy/` provides the same top-panel
+  indicator, menu and preferences for those shells, with libadwaita 1.1 /
+  GTK 4.6 fallbacks. Its click menu lists only providers that are both
+  configured and enabled, and the menu repaint avoids the GNOME 42
+  `St.ScrollView` child-registration bug that aborts the shell. A parity test
+  keeps the legacy helpers behaviourally equivalent to the ESM frontend
+  (#663).
+
+- **Linux system-tray popover (opt-in).** `ai-usagebar-tray` builds on Linux
+  with `cargo build --release --features linux-tray --bin ai-usagebar-tray`.
+  The icon goes to any StatusNotifierItem tray (Waybar, KDE, GNOME with
+  AppIndicator) and a left click toggles the same popover as on macOS and
+  Windows, rendered by WebKitGTK (the build needs npm to generate the popover
+  UI, unless `windows/popover/dist` is already built). On Hyprland the popover
+  opens next to the bar on the monitor that was clicked, placed through
+  `hyprctl` with a runtime window rule (other compositors place it
+  themselves); `[tray] hyprctl_binary` sets that executable's absolute path
+  (default `/usr/bin/hyprctl`, `~` expanded, never searched on `PATH`) for
+  NixOS and other installs outside `/usr/bin`. The tray item has the stable id
+  `ai-usagebar-tray`, so a bar that pins icons by id (Omarchy) keeps the pin
+  across restarts. Start at
+  Login writes `ai-usagebar-tray.desktop` to `$XDG_CONFIG_HOME/autostart`
+  (default `~/.config/autostart`) and refuses an executable path containing
+  `%`; links open with `xdg-open`.
+  On Omarchy, the Native popover follows the active theme's palette, uses
+  Hyprland's corner radius, and updates when the theme changes.
+  Not in this first version: global shortcuts, launching a terminal from
+  the popover, and automatic updates. Update notifications still work.
+  The default build, AUR packages, and Nix packages still need no GTK or
+  WebKit (#664).
+
+- **Grouped `[[custom]]` sources as account tabs.** Setting `group` and
+  `account` together on `[[custom]]` entries with the same display `name`
+  groups them under one category (`custom:<group>@<account>`) with account tabs
+  in the popover and `usage --json`, while keeping each entry's own `id`,
+  endpoint, credentials, and cache directory intact. The MCP `get_usage` tool
+  selects them with `provider = "custom:<group>"`, and `account` narrows that
+  to one. Ungrouped entries retain their existing `custom:<id>` IDs
+  (#592, #651).
+
+- **Antigravity status-line integration on Linux and WSL.** The multi-account
+  live-session status-line collector (`ai-usagebar antigravity setup-statusline`
+  / `ingest-statusline`) now inspects process ancestry and executable basenames
+  via `/proc` on Linux in addition to macOS, keeping the same masked labels,
+  opaque account IDs, deduplication, and 15-minute staleness policy (#593).
+
+- **A provider's name takes the colour of its status page.** When the official
+  status page of Claude, Anthropic API, Codex, Cursor or GitHub Copilot flags
+  one of that provider's own components, the TUI and the tray popover colour
+  the provider's name the way the page does — yellow for degraded performance,
+  orange for a partial outage, red for a major outage, blue for maintenance —
+  and put a `▲` / alert mark with the incident title beside it, so the name's
+  colour is not the only signal. `usage --json` carries it as an optional
+  `incident` (`severity`, `title`, `url`). Components are matched by name, so
+  trouble in a neighbouring product on the same page (claude.ai, GitHub
+  Actions) does not mark the provider. The status request is unauthenticated,
+  cached for 5 minutes per page, and overlaps the usage request with its own
+  4-second timeout. A status page that does not answer is not asked again for
+  5 minutes, and in the meantime the provider shows no mark, which says
+  nothing about its health either way. `[ui] provider_status = false` turns it
+  off (#623).
+  See [docs/vendor-endpoints.md](docs/vendor-endpoints.md#service-status).
+
+- **`[anthropic] default_label` names the unnamed Claude account.** Set it to
+  a label such as `home` and the default account reads `Claude · home` in the
+  TUI tabs and in the `display_name` of `usage --json` (read by GNOME, KDE,
+  Omarchy and the tray popovers; plain `ai-usagebar usage` keeps the machine
+  `name`, and the macOS menu bar builds its own labels and does not apply it
+  yet), the same way a named account's label is appended. Display only: ids,
+  `name`, credentials, cache and `--account` selection are unchanged. The label
+  must be a single line without control characters and must not equal an
+  `[[anthropic.accounts]]` label (config error). Optional: an unset config
+  renders exactly as before (#605).
+
+- **TUI Overview shows extra-usage money across Claude accounts.** Each Claude
+  row in Overview now shows its extra-usage spend alongside percentages, and
+  when two or more Claude accounts share a currency a `Claude extra` summary
+  row totals their spend (and cap when every account has one) (#605).
+
+- **Turn one account off without removing it.** `[ui] hidden_accounts` takes
+  the ids `usage --json` gives each entry (`openai@personal`, `anthropic`,
+  `custom:example@work`). A listed account is left out of the TUI, `usage`,
+  `usage --json` and the frontends that read it (the tray popovers, GNOME,
+  KDE, Omarchy, Linux Mint, the MCP server), and it is not fetched: no usage
+  request, no status-page lookup. Its config block, credentials and cache stay
+  as they are, and removing the id brings it back. The TUI Settings overlay
+  has an **Accounts** section with one on/off row per named account and for
+  the default account beside them; a provider with only its default account
+  keeps using its own `enabled` switch. A save that toggles no account row
+  leaves the list as it is written, and a toggle keeps the other ids on
+  their lines with their comments. The list is literal: hiding every account
+  of a provider leaves that provider on with no entry, and with every account
+  hidden `usage` fails with a message that names the key while the TUI opens
+  on a line that points at Settings. The bar widget
+  (`--vendor <v> [--account <label>]`, as a Waybar module or the GNOME top-bar
+  text runs it) is a direct request and still answers, as it does under
+  `show_default_account = false`, and the standalone macOS menu bar (`macos/`)
+  does not apply the list yet. Without the key one line changes: a TUI left
+  with no tab at all (a config edited while it runs turns every provider off)
+  now reads `Nothing to show. Press s to turn a provider or account on in
+  Settings.` where it read `No vendors to summarize.` or drew an empty panel.
+  See [docs/configuration.md](docs/configuration.md#turning-one-account-off).
+
+- **Recipe: accounts signed in inside WSL, shown by the Windows tray.**
+  Documentation only. `windows/README.md` gains "Accounts signed in inside
+  WSL": AI Usage inside WSL shares selected account figures on loopback
+  without copying login files. The Windows tray reads the figures through
+  existing `[[custom]]` sources. The guide includes a matching configuration
+  example and explains the limits of an unauthenticated local share.
+
+- **Popover Width in the tray's Settings.** Settings → Appearance → Popover
+  Width sets how wide the Windows and macOS popover is, in logical points, in
+  Classic and in Native. Type a number or use the step arrows: a click moves one
+  point, holding an arrow repeats and reaches five points per step after three
+  seconds, and the reset arrow returns to the style's own width. The range is
+  three quarters to three times that width, and the popover never grows past
+  the screen. The value is stored as `[tray] width` and applies at once.
+  Optional: with the key unset each style keeps its existing width (#672).
+
+### Fixed
+
+- **SuperGrok reports expired Grok Build logins.** If the saved OIDC login
+  has expired, direct billing skips the unusable credential and tells you to
+  run `grok login` when ACP cannot supply a reading. The app still leaves
+  token renewal to Grok Build (#670).
+
+- **A retired Codex refresh token still fetches the live usage.** When the
+  token endpoint rejected the stored refresh token with a 4xx other than 429,
+  the fetch returned before GET usage and served the cached Codex payload,
+  though the access token could still have minutes left. An empty
+  `refresh_token` already continued with the current access token, and Claude
+  has done the same since #637; Codex now does too. A 429 or a 5xx still stops
+  before that GET (#656).
+
+- **Nous Research: a plan with rolling limits no longer reads `$0.00`.** The
+  Portal moved its plans from a credit allocation to daily, weekly and monthly
+  limits, reporting consumption in `usage_window.gauges` and leaving
+  `credits_remaining` at zero. With no reader for those windows the bar, the
+  panels and `usage --json` showed a spent balance for an account nowhere near
+  its limit. Each window now gets its own meter, figure and countdown, the
+  credit rows stay as a secondary balance, and `{nous_pct}` reports the
+  all-model window (`day`, `week`, or `month`) closest to its limit with
+  `{nous_renewal}` counting down to that window's reset, while subset caps such
+  as `Large models (monthly)` render as their own row without driving the
+  account-wide headline. Accounts that still report a credit allocation are
+  unchanged (#602).
+
+- **Antigravity's live-session cards refresh their complete quota.** A status
+  line can report an unused weekly bucket while `/quota` already records
+  usage. The report prefers fresh local RPC or `agy` quota for the verified
+  same account, including reset times and per-model pools. The CLI fallback
+  checks its saved ID-token identity before fetching and before caching, and
+  uses an independent credential-scoped cache. Unmatched, unverified and stale
+  readings keep the session's own data (#597).
+
+- **Antigravity:** restrict local server discovery to `language_server*` and
+  `agy` executables (matched by `comm` or executable basename) so the Electron
+  shell (`Antigravity` / `Antigravity.exe` `HostBridgeServer`), `agy-node`
+  `ELECTRON_RUN_AS_NODE=1` sidecars (including orphaned `swarm_board` listeners
+  on Windows), and non-RPC helpers installed beneath `antigravity*` directories
+  do not return `HTTP 401 {"error":"unauthorized"}` and block the `agy` CLI and
+  saved-session fallback (#635).
+
+- **Setup guides match the code they describe.** `DEVELOPMENT.md`,
+  `docs/configuration.md` and the troubleshooting probe in
+  `docs/windows-build.md` still named Ollama's `/api/usage`, which now returns
+  usage history; they name `/api/balance`, the endpoint the provider requests.
+  The GNOME, KDE and macOS READMEs said Antigravity quota exists only while a
+  product is running; they now describe the saved-session fallback (`agy`,
+  then the Cloud Code API), and the GNOME and KDE ones say that per-account
+  status-line entries never take quota from the Cloud Code API. The Windows
+  build page lists every bare-Node contract test `make desktop-test` and
+  `make plugin-test` run and says which popover tests need `npm ci`. Node
+  requirements are given per task instead of "18+" and "20+": 22.18+ for
+  `make test`, because `windows/popover/popover.test.mjs` imports a TypeScript
+  file, and 20.19+ or 22.12+ (the range the locked Vite declares) for the tray
+  build alone.
+
+### Security
+
+- Browser openers and the Linux tray's compositor helper no longer inherit
+  provider API keys from the app's environment.
+
+- Updated the locked URL parser and optional QUIC dependencies to their
+  patched releases.
+
+- **Windows tray links no longer pass through a command shell.** The tray
+  passes web links directly to Explorer, as device-code sign-in already did
+  (#653).
+
+## [1.52.3] — 2026-11-18
+
+### Fixed
+
+- **A starred Cursor On-Demand row reaches the macOS and Windows menu bar.**
+  The popover draws On-Demand spend as a bar and lets it be starred, but the
+  menu-bar strip skipped every text row, so that star painted nothing: Chart
+  dropped the bar, and Logos left Cursor out when On-Demand was its only star.
+  The strip now reads a text row that carries `percent` and `severity` as a
+  metric headed by its amount, and the highest-window race still passes it
+  over (#641).
+
+- **A tray star whose metric the provider stopped reporting no longer blocks a
+  new one.** Customize lists only the rows a card has now, so a starred row that
+  left the card (Claude without a five-hour window, an Antigravity cadence the
+  running product does not report) could not be unstarred, yet it still counted
+  toward the two-star cap: starring another metric answered "Up to 2 stars per
+  provider" with one star or none in view. Starring at the cap now drops the
+  stars the card cannot show; with room to spare they stay for when their rows
+  return (#639).
 ## [1.52.2] — 2026-11-16
 
 ### Fixed
@@ -5556,7 +6120,18 @@ vendors. Highlights:
 - Live API smoke test suite (`make smoke`) that exercises the real
   undocumented endpoints to detect schema drift before users do.
 
-[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.58.0...HEAD
+[1.58.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.2...v1.58.0
+[1.57.2]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.1...v1.57.2
+[1.57.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.0...v1.57.1
+[1.57.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.56.0...v1.57.0
+[1.56.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.2...v1.56.0
+[1.55.2]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.1...v1.55.2
+[1.55.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.0...v1.55.1
+[1.55.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.54.0...v1.55.0
+[1.54.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.53.0...v1.54.0
+[1.53.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.3...v1.53.0
+[1.52.3]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.2...v1.52.3
 [1.52.2]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.1...v1.52.2
 [1.52.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.0...v1.52.1
 [1.52.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.51.0...v1.52.0

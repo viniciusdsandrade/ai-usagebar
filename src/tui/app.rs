@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use reqwest::Client;
 
 use crate::cache::DEFAULT_TTL;
-use crate::config::{Config, CustomProviderConfig};
+use crate::config::{Config, CustomProviderConfig, RuntimeConfig, RuntimePreferences};
 use crate::error::{AppError, Result};
 use crate::outcome::fetch_api_keyed;
 use crate::theme::Theme;
@@ -140,7 +140,7 @@ impl TabId {
                 name: spec.name.clone(),
                 short_name: spec.short_name.clone(),
             },
-            account: None,
+            account: spec.account.clone(),
             desktop: false,
         }
     }
@@ -160,20 +160,53 @@ impl TabId {
 /// every other vendor is a single tab. With no extra accounts and
 /// `overview_vendors` unset, the result equals `config.enabled_vendors()` in
 /// canonical order. When the list is set, listed vendors lead and unlisted
-/// enabled vendors follow in that same canonical order.
+/// enabled vendors follow in that same canonical order. Accounts named in
+/// `[ui] hidden_accounts` are left out.
 ///
 /// Config-only and pure — no Desktop profiles. Production uses
 /// [`tabs_with_desktop`]; this stays for the hermetic unit tests and any caller
 /// that only wants configured accounts.
 pub fn tabs_from_config(config: &Config) -> Vec<TabId> {
-    build_tabs(config, &[])
+    without_hidden_accounts(config, all_tabs_from_config(config))
 }
 
 /// The production aggregate-view tab list: configured accounts plus every saved
-/// Claude Desktop profile that has usable credentials. Desktop discovery is
-/// best-effort and macOS-only; anywhere else this equals [`tabs_from_config`].
+/// Claude Desktop profile that has usable credentials, minus the accounts named
+/// in `[ui] hidden_accounts`. Desktop discovery is best-effort and macOS-only;
+/// anywhere else this equals [`tabs_from_config`].
 pub fn tabs_with_desktop(config: &Config) -> Vec<TabId> {
+    without_hidden_accounts(config, all_tabs_with_desktop(config))
+}
+
+/// [`tabs_from_config`] before `[ui] hidden_accounts` is applied. The Settings
+/// overlay lists accounts from this, so one that is off can be turned on again.
+pub fn all_tabs_from_config(config: &Config) -> Vec<TabId> {
+    build_tabs(config, &[])
+}
+
+/// [`tabs_with_desktop`] before `[ui] hidden_accounts` is applied. Callers use
+/// it to tell "nothing is enabled" from "everything enabled is hidden", and
+/// the report starts from it because a status-line session gets its id only
+/// after this list is expanded.
+pub fn all_tabs_with_desktop(config: &Config) -> Vec<TabId> {
     build_tabs(config, &desktop_profile_labels(config))
+}
+
+/// Drop the tabs `[ui] hidden_accounts` names. Applied to the finished list,
+/// after the default-account rules in [`build_tabs`], so hiding every named
+/// account does not bring back a default one that `show_default_account =
+/// false` suppressed: a provider whose accounts are all hidden has no tab.
+fn without_hidden_accounts(config: &Config, tabs: Vec<TabId>) -> Vec<TabId> {
+    if config.ui.hidden_accounts.is_empty() {
+        return tabs;
+    }
+    tabs.into_iter()
+        .filter(|tab| {
+            !config
+                .ui
+                .is_account_hidden(&crate::report::tab_report_id(config, tab))
+        })
+        .collect()
 }
 
 /// Enabled vendors in `[ui] overview_vendors` order. Unlisted vendors keep
@@ -209,7 +242,7 @@ fn vendors_for_tabs(config: &Config) -> Vec<VendorId> {
 /// authenticates but reports another account's (often zero) usage, which no
 /// credential-health check can catch. The app-maintained Desktop token is the
 /// one source that avoids both the rotation war and that silent misattribution.
-fn build_tabs(config: &Config, desktop_labels: &[String]) -> Vec<TabId> {
+pub(crate) fn build_tabs(config: &Config, desktop_labels: &[String]) -> Vec<TabId> {
     let desktop_set: HashSet<&str> = desktop_labels.iter().map(String::as_str).collect();
     let mut tabs = Vec::new();
     for vendor in vendors_for_tabs(config) {
@@ -277,7 +310,7 @@ fn build_tabs(config: &Config, desktop_labels: &[String]) -> Vec<TabId> {
 /// (elsewhere there is no Desktop app); best-effort, so an unreadable profile
 /// store just yields none rather than failing the whole tab list.
 #[cfg(target_os = "macos")]
-fn desktop_profile_labels(config: &Config) -> Vec<String> {
+pub(crate) fn desktop_profile_labels(config: &Config) -> Vec<String> {
     let Ok(paths) = crate::claude_desktop::Paths::resolve(&config.anthropic) else {
         return Vec::new();
     };
@@ -292,7 +325,7 @@ fn desktop_profile_labels(config: &Config) -> Vec<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn desktop_profile_labels(_config: &Config) -> Vec<String> {
+pub(crate) fn desktop_profile_labels(_config: &Config) -> Vec<String> {
     Vec::new()
 }
 
@@ -332,6 +365,9 @@ pub struct App {
     pub tabs_meta: Vec<TabId>,
     pub active: usize,
     pub tabs: Vec<TabState>,
+    /// Each tab's provider incident, parallel to `tabs`; `None` when the
+    /// status page reports none or could not be reached.
+    pub incidents: Vec<Option<crate::incident::IncidentBanner>>,
     /// Tab identities with a request currently in flight. Kept separate from
     /// `tabs` so a successful snapshot remains visible while it is refreshed.
     refreshing_tabs: HashSet<TabId>,
@@ -358,6 +394,9 @@ pub struct App {
     pub context: Option<crate::tui::context::ContextState>,
     /// Presentation style for the vendor navigation box (`[ui] vendor_box`).
     pub vendor_box: crate::config::VendorBoxStyle,
+    /// `[anthropic] default_label`: shown in place of the unnamed Claude
+    /// account's name. Display only; never used to select credentials or cache.
+    pub anthropic_default_label: Option<String>,
     /// Interactive rects from the most recent draw, for mouse hit-testing.
     pub hit: std::rc::Rc<std::cell::RefCell<HitTargets>>,
 }
@@ -366,13 +405,13 @@ impl App {
     pub fn new(tabs_meta: Vec<TabId>) -> Self {
         // Production: resolve the palette from the environment (Omarchy theme
         // if present, else One Dark).
-        Self::with_theme(tabs_meta, Theme::default().merged_with_omarchy())
+        Self::with_theme(tabs_meta, crate::tui::style::active_theme())
     }
 
     /// Like [`App::new`] but with an explicit theme. Lets tests build an `App`
     /// without reading the real Omarchy theme file
     /// (`~/.local/state/omarchy/current/theme/colors.toml`) — `new` resolves
-    /// that path and the `$HOME` env var via `merged_with_omarchy`, which is
+    /// that path and the `$HOME` env var via `active_theme`, which is
     /// not hermetic. Production code uses `new`/`new_with_primary`.
     pub fn with_theme(tabs_meta: Vec<TabId>, theme: Theme) -> Self {
         let n = tabs_meta.len();
@@ -380,6 +419,7 @@ impl App {
             tabs_meta,
             active: 0,
             tabs: vec![TabState::Loading; n],
+            incidents: vec![None; n],
             refreshing_tabs: HashSet::new(),
             tab_generation: 0,
             overview: false,
@@ -391,6 +431,7 @@ impl App {
             context_generation: 0,
             context: None,
             vendor_box: crate::config::VendorBoxStyle::Sidebar,
+            anthropic_default_label: None,
             hit: std::rc::Rc::new(std::cell::RefCell::new(HitTargets::default())),
         }
     }
@@ -433,6 +474,7 @@ impl App {
             .and_then(|tab| tabs_meta.iter().position(|candidate| candidate == tab))
             .unwrap_or(fallback);
         self.tabs = vec![TabState::Loading; tabs_meta.len()];
+        self.incidents = vec![None; tabs_meta.len()];
         self.tabs_meta = tabs_meta;
         self.refreshing_tabs.clear();
     }
@@ -474,20 +516,34 @@ impl App {
         let Some(index) = self.tabs_meta.iter().position(|current| current == tab) else {
             return false;
         };
-        let was_refreshing = self.refreshing_tabs.remove(tab);
-        // If revalidation fails after a successful snapshot, preserve the
-        // useful data but make the failure explicit. Initial failures still
-        // become the normal Error state because there is no data to preserve.
-        if was_refreshing
-            && let TabState::Ready(ready) = &mut self.tabs[index]
-            && let TabState::Error { message, .. } = state
-        {
-            ready.stale = true;
-            ready.last_error = Some((0, message));
-        } else {
-            self.tabs[index] = state;
-        }
+        self.refreshing_tabs.remove(tab);
+        // The provider decides whether cached usage can still be displayed.
+        // It returns a stale Ready state when fallback is allowed.
+        self.tabs[index] = state;
         true
+    }
+
+    /// Record `tab`'s provider incident from a finished refresh. A result from
+    /// a previous tab set is dropped, like [`App::apply_refresh`] does.
+    pub fn set_incident(
+        &mut self,
+        generation: u64,
+        tab: &TabId,
+        incident: Option<crate::incident::IncidentBanner>,
+    ) {
+        if generation != self.tab_generation {
+            return;
+        }
+        if let Some(index) = self.tabs_meta.iter().position(|current| current == tab)
+            && let Some(slot) = self.incidents.get_mut(index)
+        {
+            *slot = incident;
+        }
+    }
+
+    /// The incident recorded for the tab at `index`, if any.
+    pub fn tab_incident(&self, index: usize) -> Option<&crate::incident::IncidentBanner> {
+        self.incidents.get(index).and_then(Option::as_ref)
     }
 
     /// Move to the first tab of `primary`'s vendor (the default account tab,
@@ -608,7 +664,34 @@ pub async fn refresh_one(
     tab: &TabId,
     freshness: Freshness,
 ) -> TabState {
-    match build_outcome(client, config, tab, freshness).await {
+    refresh_one_with_preferences(
+        client,
+        config,
+        tab,
+        freshness,
+        &RuntimePreferences::default(),
+    )
+    .await
+}
+
+/// Fetch and render one tab using the preferences in the loaded config file.
+pub async fn refresh_one_with_config(
+    client: &Client,
+    config: &RuntimeConfig,
+    tab: &TabId,
+    freshness: Freshness,
+) -> TabState {
+    refresh_one_with_preferences(client, config, tab, freshness, &config.preferences).await
+}
+
+async fn refresh_one_with_preferences(
+    client: &Client,
+    config: &Config,
+    tab: &TabId,
+    freshness: Freshness,
+    preferences: &RuntimePreferences,
+) -> TabState {
+    match build_outcome(client, config, tab, freshness, preferences).await {
         Ok(outcome) => {
             // Resolve the cache age (a duration from "now" at fetch time) into an
             // absolute instant ONCE. Without this, sections_for would recompute
@@ -681,12 +764,20 @@ fn api_key_and_cache(
 async fn fetch_custom_outcome(
     client: &Client,
     spec: &CustomProviderConfig,
+    scales: &crate::config::CustomRowScales,
     api_key: &str,
     cache: crate::cache::Cache,
 ) -> Result<VendorOutcome> {
     let cache = cache.redacting(api_key);
     let outcome = fetch_api_keyed(
-        crate::custom::fetch_snapshot(client, spec, api_key, &cache, spec.cache_ttl()),
+        crate::custom::fetch_snapshot_scaled(
+            client,
+            spec,
+            scales,
+            api_key,
+            &cache,
+            spec.cache_ttl(),
+        ),
         api_key,
     )
     .await?;
@@ -698,6 +789,7 @@ async fn build_outcome(
     config: &Config,
     tab: &TabId,
     freshness: Freshness,
+    preferences: &RuntimePreferences,
 ) -> Result<VendorOutcome> {
     let vendor = match &tab.source {
         TabSource::Builtin(vendor) => *vendor,
@@ -709,7 +801,8 @@ async fn build_outcome(
             })?;
             let api_key = spec.resolve_api_key()?;
             let cache = crate::cache::Cache::for_vendor_account("custom", id)?;
-            return fetch_custom_outcome(client, spec, &api_key, cache).await;
+            let scales = preferences.custom_scales.for_provider(id);
+            return fetch_custom_outcome(client, spec, scales, &api_key, cache).await;
         }
     };
     // The built-in vendors share one TTL; a wire-only read (the key check)
@@ -834,9 +927,16 @@ async fn build_outcome(
             let endpoints = crate::deepseek::fetch::Endpoints::default();
             let outcome = fetch_api_keyed(
                 async {
-                    crate::deepseek::fetch_snapshot(client, &api_key, &cache, &endpoints, ttl)
-                        .await
-                        .map(Into::into)
+                    crate::deepseek::fetch::fetch_configured_snapshot(
+                        client,
+                        &api_key,
+                        &cache,
+                        &endpoints,
+                        ttl,
+                        preferences.deepseek_currency,
+                    )
+                    .await
+                    .map(Into::into)
                 },
                 &api_key,
             )
@@ -954,6 +1054,34 @@ async fn build_outcome(
             .await?;
             Ok(outcome)
         }
+        VendorId::ExperientialLabs => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            fetch_api_keyed(
+                crate::explabs::fetch_snapshot(client, &api_key, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
+        VendorId::MartLlm => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            fetch_api_keyed(
+                crate::martllm::fetch_snapshot(client, &api_key, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
+        VendorId::Fireworks => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            let account = config.fireworks.account_id.as_deref().unwrap_or_default();
+            fetch_api_keyed(
+                crate::fireworks::fetch_snapshot(client, &api_key, account, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
         VendorId::Mistral => {
             let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
             let endpoints = crate::mistral::fetch::Endpoints::default();
@@ -1023,19 +1151,20 @@ async fn build_outcome(
         }
         VendorId::Antigravity => {
             // No API key: the local Antigravity server is the source, and the
-            // saved Google session stands in while nothing is running.
+            // saved Google session is only used directly if explicitly enabled.
             let cache = crate::cache::Cache::for_vendor("antigravity")?;
             let oauth = crate::antigravity::cloud::OauthClient::from_config(
                 config.antigravity.oauth_client_id.as_deref(),
                 config.antigravity.oauth_client_secret.as_deref(),
             );
-            let outcome = crate::antigravity::fetch_snapshot(
+            let outcome = crate::antigravity::fetch::fetch_snapshot_with_policy(
                 client,
                 &cache,
                 ttl,
                 oauth.as_ref(),
                 config.antigravity.agy_binary.as_deref(),
                 config.antigravity.ide_language_server,
+                config.antigravity.oauth_fallback,
             )
             .await?;
             Ok(outcome.into())
@@ -2053,29 +2182,42 @@ mod tests {
     }
 
     #[test]
-    fn failed_revalidation_preserves_snapshot_with_visible_warning() {
+    fn completed_refresh_error_replaces_the_snapshot_but_in_flight_keeps_it() {
         let tab = TabId::vendor(VendorId::Openrouter);
         let fetched_at = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
         let mut app = App::with_theme(vec![tab.clone()], Theme::default());
         app.tabs[0] = ready_at(fetched_at);
 
         assert!(app.begin_refresh(&tab));
-        assert!(app.apply_refresh(app.tab_generation, &tab, TabState::error("refresh failed"),));
+        assert!(matches!(&app.tabs[0], TabState::Ready(ready)
+            if ready.fetched_at == Some(fetched_at)));
+
+        let failed = TabState::error_with_plan("refresh failed", Some("Pro".into()));
+        assert!(app.apply_refresh(app.tab_generation, &tab, failed));
         assert!(!app.is_refreshing(&tab));
-        match &app.tabs[0] {
-            TabState::Ready(ready) => {
-                assert_eq!(ready.fetched_at, Some(fetched_at));
-                assert!(ready.stale);
-                assert_eq!(ready.last_error, Some((0, "refresh failed".into())));
-            }
-            other => panic!("last successful snapshot was lost: {other:?}"),
-        }
-        let sections = crate::tui::panels::sections_for(&app.tabs[0], Utc::now(), 5);
-        assert!(sections.iter().any(|section| matches!(
-            section,
-            crate::tui::panels::Section::Text { label, value }
-                if label == "Warning" && value == "refresh failed"
-        )));
+        assert!(matches!(&app.tabs[0], TabState::Error { message, plan }
+            if message == "refresh failed" && plan.as_deref() == Some("Pro")));
+    }
+
+    #[test]
+    fn backend_approved_stale_snapshot_still_replaces_in_flight_state() {
+        let tab = TabId::vendor(VendorId::Openrouter);
+        let earlier = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
+        let cached = Utc.with_ymd_and_hms(2026, 5, 23, 12, 1, 0).unwrap();
+        let mut app = App::with_theme(vec![tab.clone()], Theme::default());
+        app.tabs[0] = ready_at(earlier);
+        assert!(app.begin_refresh(&tab));
+
+        let TabState::Ready(mut ready) = ready_at(cached) else {
+            unreachable!();
+        };
+        ready.stale = true;
+        ready.last_error = Some((401, crate::error::AUTH_FAILURE_MESSAGE.into()));
+        assert!(app.apply_refresh(app.tab_generation, &tab, TabState::Ready(ready)));
+        assert!(!app.is_refreshing(&tab));
+        assert!(matches!(&app.tabs[0], TabState::Ready(ready)
+            if ready.stale && ready.fetched_at == Some(cached)
+                && ready.last_error.as_ref().map(|(status, _)| *status) == Some(401)));
     }
 
     #[test]
@@ -2224,6 +2366,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hidden_accounts_leave_the_tab_list_and_only_they_do() {
+        let mut config = config_with_accounts(&["work", "personal"]);
+        let all = vec![
+            TabId::vendor(VendorId::Anthropic),
+            TabId::account("work"),
+            TabId::account("personal"),
+        ];
+        assert_eq!(
+            tabs_from_config(&config),
+            all,
+            "nothing listed, nothing hidden"
+        );
+
+        // An id that matches no account is ignored, not an error.
+        config.ui.hidden_accounts = vec!["anthropic@personal".into(), "anthropic@gone".into()];
+        assert_eq!(
+            tabs_from_config(&config),
+            vec![TabId::vendor(VendorId::Anthropic), TabId::account("work")]
+        );
+        // The unfiltered list still has it, which is how Settings shows a row
+        // to turn it on again.
+        assert_eq!(all_tabs_from_config(&config), all);
+    }
+
+    #[test]
+    fn hiding_every_account_of_a_provider_leaves_it_without_a_tab() {
+        // The last visible account can be hidden like any other: the list is
+        // literal. In particular the default account that
+        // `show_default_account = false` suppressed does not come back to
+        // fill the gap, which would fetch an account the user turned off.
+        let mut config = config_with_accounts(&["work", "personal"]);
+        config.anthropic.show_default_account = false;
+        config.ui.hidden_accounts = vec!["anthropic@work".into(), "anthropic@personal".into()];
+        assert!(tabs_from_config(&config).is_empty());
+        assert_eq!(
+            all_tabs_from_config(&config),
+            vec![TabId::account("work"), TabId::account("personal")]
+        );
+    }
+
+    #[test]
+    fn a_grouped_custom_account_is_hidden_by_its_report_id() {
+        let grouped = |id: &str, account: &str| CustomProviderConfig {
+            group: Some("example".into()),
+            account: Some(account.into()),
+            ..custom_spec(id, true)
+        };
+        let mut config = config_with_accounts(&[]);
+        config.anthropic.enabled = false;
+        config.custom = vec![
+            grouped("example_work", "work"),
+            grouped("example_personal", "personal"),
+        ];
+        config.ui.hidden_accounts = vec!["custom:example@work".into()];
+        assert_eq!(
+            tabs_from_config(&config),
+            vec![TabId::custom(&config.custom[1])]
+        );
+    }
+
     fn custom_fetch_spec(url: String) -> CustomProviderConfig {
         CustomProviderConfig {
             id: "mytool".into(),
@@ -2263,7 +2466,7 @@ mod tests {
         let c = Cache::at(td.path().join("custom").join("mytool"));
         let error_path = c.last_error_path();
         let spec = custom_fetch_spec(format!("{}/v1/usage", server.url()));
-        let err = fetch_custom_outcome(&client, &spec, key, c)
+        let err = fetch_custom_outcome(&client, &spec, &Default::default(), key, c)
             .await
             .unwrap_err();
         let rendered = err.user_message();
@@ -2287,7 +2490,7 @@ mod tests {
             ..custom_fetch_spec(format!("{}/v1/usage", ok_server.url()))
         };
         let c = Cache::at(dir.clone());
-        let warm = fetch_custom_outcome(&client, &ok_spec, key, c)
+        let warm = fetch_custom_outcome(&client, &ok_spec, &Default::default(), key, c)
             .await
             .unwrap();
         assert!(!warm.stale);
@@ -2304,7 +2507,7 @@ mod tests {
             ..custom_fetch_spec(format!("{}/v1/usage", fail_server.url()))
         };
         let c = Cache::at(dir.clone());
-        let stale = fetch_custom_outcome(&client, &fail_spec, key, c)
+        let stale = fetch_custom_outcome(&client, &fail_spec, &Default::default(), key, c)
             .await
             .unwrap();
         let (_, warm_msg) = stale.last_error.expect("500 must record last_error");
@@ -2315,7 +2518,7 @@ mod tests {
         let td3 = tempfile::TempDir::new().unwrap();
         let c = Cache::at(td3.path().join("custom").join("mytool"));
         let cold_error_path = c.last_error_path();
-        let cold_err = fetch_custom_outcome(&client, &fail_spec, key, c)
+        let cold_err = fetch_custom_outcome(&client, &fail_spec, &Default::default(), key, c)
             .await
             .unwrap_err();
         let cold_rendered = cold_err.user_message();
@@ -2342,7 +2545,7 @@ mod tests {
         let c = Cache::at(td.path().join("custom").join("mytool"));
         let payload_path = c.payload_path();
         let spec = custom_fetch_spec(format!("{}/v1/usage", server.url()));
-        fetch_custom_outcome(&Client::new(), &spec, key, c)
+        fetch_custom_outcome(&Client::new(), &spec, &Default::default(), key, c)
             .await
             .unwrap();
         let persisted = std::fs::read_to_string(&payload_path).unwrap();

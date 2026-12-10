@@ -286,17 +286,20 @@ try {
     ...card, id: 'anthropic@work', title: 'Claude · work',
     rows: [quotaRow('Session', 90), { ...card.rows[1] }],
   };
-  const multiAccount = (accountTab = {}, primary = payload.primary) => renderToStaticMarkup(React.createElement(TooltipProvider, {},
+  const multiAccount = (accountTab = {}, primary = payload.primary, os = '') => renderToStaticMarkup(React.createElement(TooltipProvider, {},
     React.createElement(LanguageProvider, { language: 'en' },
       React.createElement(NativeDashboard, {
         cards: [card, workCard, { ...card, id: 'zai', title: 'Z.AI', rows: [quotaRow('Session', 10)] }],
         hint: false,
         layout: { ...emptyLayout(), popoverStyle: 'native', accountTab },
-        nowMs, payload: { ...payload, primary },
+        nowMs, payload: { ...payload, primary, os },
         onCustomizeProvider() {}, onDismissHint() {}, onOpenCustomize() {}, onOpenSettings() {},
         onRowAction() {}, onRowMenuOpenChange() {}, onSelectAccount() {},
         onSwitchAccount() {}, onToggleCollapse() {}, onToggleShowAs() {},
       }))));
+  const macTabs = multiAccount({}, payload.primary, 'macos');
+  assert.deepEqual(macTabs.match(/aria-keyshortcuts="[^"]*"/g), ['aria-keyshortcuts="Meta+1"', 'aria-keyshortcuts="Meta+2"']);
+  assert.doesNotMatch(multiAccount({}, payload.primary, 'windows'), /aria-keyshortcuts/);
   const tabs = multiAccount();
   // One provider tab per provider, not one per account: Claude and Z.AI.
   assert.equal((tabs.match(/class="native-tab"/g) || []).length, 2);
@@ -412,6 +415,40 @@ try {
   assert.doesNotMatch(menuEnglish, /Usage Window|Focused Provider|Highest consumption/);
   const preferences = settingsTab('preferences');
   assert.match(preferences, /Aparência/);
+  // Popover Width sits under Appearance in both styles. With no `[tray] width` it shows the
+  // style's own width, and its limits are three quarters and three times that width.
+  assert.match(preferences, /Largura do popover/);
+  assert.match(preferences, /role="spinbutton"/);
+  assert.match(preferences, /aria-valuemin="293"/);
+  assert.match(preferences, /aria-valuemax="1170"/);
+  assert.match(preferences, /aria-valuenow="390"/);
+  assert.match(preferences, /Restaurar largura original/);
+  assert.match(preferences, /Aumentar largura/);
+  assert.match(preferences, /Diminuir largura/);
+  const widthPreferences = (payload, popoverStyle = 'native') => settingsTab('preferences', {
+    ...settingsProps,
+    layout: { ...emptyLayout(), popoverStyle },
+    payload: { ...settingsPayload, ...payload },
+  });
+  assert.match(widthPreferences({ popoverWidth: 337 }), /aria-valuenow="337"/);
+  assert.doesNotMatch(widthPreferences({ os: 'linux' }), /Largura do popover|role="spinbutton"/);
+  // A stored width outside the active style's limits is shown at the limit, as the host draws it.
+  assert.match(widthPreferences({ popoverWidth: 100 }), /aria-valuenow="293"/);
+  // So is a hand-edited 0, and the reset arrow stays enabled: the key is set.
+  const zeroWidth = widthPreferences({ popoverWidth: 0 });
+  assert.match(zeroWidth, /aria-valuenow="293"/);
+  assert.doesNotMatch(zeroWidth, /class="popover-width-reset"[^>]*disabled/);
+  assert.match(preferences, /class="popover-width-reset"[^>]*disabled/);
+  const classicWidth = widthPreferences({}, 'classic');
+  assert.match(classicWidth, /Largura do popover/);
+  assert.match(classicWidth, /aria-valuemin="225"/);
+  assert.match(classicWidth, /aria-valuemax="900"/);
+  assert.match(classicWidth, /aria-valuenow="300"/);
+  // A refused save is said under the row, not only inside the hover hint.
+  assert.doesNotMatch(preferences, /aria-invalid/);
+  const refusedWidth = widthPreferences({ popoverWidthError: 'Could not save the popover width.' });
+  assert.match(refusedWidth, /Could not save the popover width\./);
+  assert.match(refusedWidth, /aria-invalid="true"/);
   assert.match(preferences, /Exibição do uso/);
   assert.match(preferences, /Meta de uso/);
   assert.doesNotMatch(preferences, /Barra de menus/);
@@ -420,6 +457,12 @@ try {
     payload: { ...emptyPayload(''), os: 'windows' },
   });
   assert.equal((windowsNative.match(/role="tab"/g) || []).length, 3);
+  const linuxGeneral = settingsTab('general', {
+    ...settingsProps,
+    payload: { ...settingsPayload, os: 'linux', updates: 'auto', shortcut: 'Ctrl+U' },
+  });
+  assert.doesNotMatch(linuxGeneral, /Atalho global|Ctrl\+U/);
+  assert.match(linuxGeneral, /Avisar/);
   const macClassic = settingsTab('general', {
     ...settingsProps,
     layout: { ...emptyLayout(), popoverStyle: 'classic' },
@@ -503,6 +546,7 @@ try {
   assert.match(iconButtonTag(topBar({ onReset() {}, resetArmed: true, resetLabel: 'Reset All Customization', onDetect() {} }), 'Click again to confirm')[0], /data-armed=""/);
   // The wiring (static): App offers Detect only on the Classic Customize screen.
   const appSource = await readFile(new URL('./src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSource, /shortcutsEnabled=\{!locked\}/);
   assert.match(appSource, /onDetect=\{screen === "customize" && !native \?/);
   // The single provider list: an enabled row that still needs its credential
   // keeps the hint off the row's text — it rides an alert icon beside the name
@@ -752,6 +796,7 @@ try {
   const deviceOff = signInView({ phase: 'unavailable', reason: 'device-off' });
   assert.match(deviceOff, /Device sign-in is off for this account\. Turn it on in ChatGPT(?:'|&#x27;)s security settings/);
   assert.match(deviceOff, /<button[^>]*>.*?Use the terminal<\/button>/s);
+  assert.doesNotMatch(signInView({ phase: 'unavailable', reason: 'device-off', onTerminal: undefined }), /Use the terminal/);
   assert.doesNotMatch(deviceOff, /data-variant="primary"/);
   assert.match(signInView({ phase: 'unavailable', reason: 'cli-missing' }), /Codex(?:'|&#x27;)s command-line tool isn(?:'|&#x27;)t installed here/);
   assert.match(signInView({ phase: 'unavailable', reason: 'custom-path' }), /config\.toml points Codex at a login file of its own/);
@@ -808,6 +853,26 @@ try {
       }))));
   iconButtonTag(hintCard({ dismissTitle: 'Close this notice' }), 'Close this notice');
   iconButtonTag(hintCard({}), 'Dismiss');
+  // Active incident indicator colors the provider name and renders an accessible alert badge.
+  const incidentCard = {
+    ...card,
+    incident: { severity: 'partial_outage', title: 'Claude API outage', url: 'https://status.claude.com/' },
+  };
+  const incidentSection = sectionMarkup(emptyLayout(), 'en', incidentCard);
+  assert.match(incidentSection, /data-incident="partial_outage"/);
+  assert.match(incidentSection, /text-incident-orange[^>]*>Claude</);
+  assert.match(incidentSection, /aria-label="Active incident: Claude API outage"/);
+  const incidentNative = renderToStaticMarkup(React.createElement(TooltipProvider, {},
+    React.createElement(LanguageProvider, { language: 'en' },
+      React.createElement(NativeDashboard, {
+        cards: [incidentCard], hint: false, layout: { ...emptyLayout(), popoverStyle: 'native' }, nowMs, payload,
+        onCustomizeProvider() {}, onDismissHint() {}, onOpenCustomize() {}, onOpenSettings() {},
+        onRowAction() {}, onRowMenuOpenChange() {}, onSwitchAccount() {},
+        onToggleCollapse() {}, onToggleShowAs() {},
+      }))));
+  assert.match(incidentNative, /class="native-tab" data-active="true" data-incident="partial_outage"/);
+  // The tab strip shows the incident as a colour; its accessible name has to say it too.
+  assert.match(incidentNative, /aria-label="Claude[^"]*, Active incident: Claude API outage"[^>]*class="native-tab"/);
   console.log('native dashboard: ok');
 } finally {
   await server.close();
