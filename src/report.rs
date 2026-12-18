@@ -96,6 +96,9 @@ impl Entry {
         if self.stale || self.error.is_some() {
             return;
         }
+        // As in notify::metric_rows, a heading scopes the following metrics
+        // across spacers. Session and Weekly can both contain "Gemini".
+        let mut heading = None;
         for section in &mut self.sections {
             let ReportSection::Metric {
                 label,
@@ -112,6 +115,13 @@ impl Entry {
                 ..
             } = section
             else {
+                match section {
+                    ReportSection::Text { label, value, .. } if value.is_empty() => {
+                        heading = Some(label.as_str());
+                    }
+                    ReportSection::Spacer => {}
+                    _ => heading = None,
+                }
                 continue;
             };
             if group.as_deref() == Some(SESSIONS_GROUP)
@@ -128,8 +138,10 @@ impl Entry {
                     usage_pace(usage, *reset_at, *window_secs, now);
             }
             if let Some(history) = history.as_deref_mut() {
-                let key = crate::history::metric_key(&self.id, group.as_deref(), label);
-                if let Some((line, points)) = history.record(key, *reset_at, *percent, now) {
+                let key = crate::history::metric_key(&self.id, group.as_deref().or(heading), label);
+                // A partial refill moves the countdown, but the same budget continues.
+                let window_reset = reset_at.filter(|_| regen.is_none());
+                if let Some((line, points)) = history.record(key, window_reset, *percent, now) {
                     *spark = Some(line);
                     *spark_points = Some(points);
                 }
@@ -1927,6 +1939,63 @@ mod tests {
             serde_json::from_slice(&std::fs::read(directory.join("history.json")).unwrap())
                 .unwrap();
         assert_eq!(state["series"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trend_keeps_same_named_session_and_weekly_pools_separate() {
+        let tab = TabId::vendor(VendorId::Antigravity);
+        let (mut account, _, now) = antigravity_readings();
+        // With distant resets the two series used to clear each other. When
+        // both windows end together, one percentage overwrote the other.
+        for weekly_reset in [chrono::Duration::days(7), chrono::Duration::hours(5)] {
+            let temp = tempfile::tempdir().unwrap();
+            account.snapshot.weekly.as_mut().unwrap().resets_at = Some(now + weekly_reset);
+            let mut rows = Vec::new();
+            for step in 0..3 {
+                let at = now + chrono::Duration::minutes(5 * i64::from(step));
+                account.updated_at = at;
+                account.snapshot.session.as_mut().unwrap().utilization_pct = 10 + step;
+                account.snapshot.weekly.as_mut().unwrap().utilization_pct = 60 + step;
+                let mut entries = [entry_from_antigravity_account(&tab, &account, at)];
+                annotate_usage(&mut entries, Some(temp.path()), at);
+                rows = json_rows(&entries);
+            }
+            let metrics = &rows[0]["metrics"];
+            assert_eq!(metrics[0]["label"], "Gemini");
+            assert_eq!(metrics[1]["label"], "Gemini");
+            assert_eq!(metrics[0]["spark_points"], json!([10, 11, 12]));
+            assert_eq!(metrics[1]["spark_points"], json!([60, 61, 62]));
+        }
+    }
+
+    #[test]
+    fn trend_keeps_the_budget_across_a_partial_refill() {
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut entries = [entry("synthetic", Vec::new())];
+        // A 2% refill after eight minutes moves the next tick 202 minutes
+        // ahead. It does not start a new weekly budget.
+        for (minute, used, tick) in [(0, 30, 8), (5, 31, 8), (10, 29, 210)] {
+            let mut section = metric("Weekly credits", used, "", "");
+            if let ReportSection::Metric {
+                reset_at, regen, ..
+            } = &mut section
+            {
+                *reset_at = Some(now + chrono::Duration::minutes(tick));
+                *regen = Some("2%".into());
+            }
+            entries[0].sections = vec![section];
+            let at = now + chrono::Duration::minutes(minute);
+            annotate_usage(&mut entries, Some(temp.path()), at);
+        }
+        let rows = json_rows(&entries);
+        let weekly = &rows[0]["metrics"][0];
+        assert_eq!(weekly["spark_points"], json!([30, 31, 29]));
+        assert_eq!(
+            weekly["reset_at"],
+            json!(now + chrono::Duration::minutes(210))
+        );
+        assert_eq!(weekly["regen"], "2%");
     }
 
     #[test]
@@ -3740,6 +3809,197 @@ mod tests {
                 ("Rolling window (5h)", Some(window_reset)),
             ])
         );
+    }
+
+    #[test]
+    fn kimi_json_paces_only_fixed_windows_with_reported_resets() {
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let rolling_reset = now + chrono::Duration::hours(2);
+        let weekly_reset = now + chrono::Duration::days(4);
+        let monthly_reset = now + chrono::Duration::days(13);
+        let render = |snapshot| {
+            let state = TabState::Ready(Box::new(ReadyTab {
+                snapshot: VendorSnapshot::Kimi(snapshot),
+                stale: false,
+                last_error: None,
+                fetched_at: None,
+                display: Default::default(),
+            }));
+            let mut entries = [entry_from_state(
+                &TabId::vendor(VendorId::Kimi),
+                &state,
+                now,
+            )];
+            annotate_usage(&mut entries, None, now);
+            serde_json::from_str::<serde_json::Value>(&render_json_for_primary(&entries, None))
+                .unwrap()
+        };
+        let legacy = KimiSnapshot {
+            plan: Some("Kimi Code".into()),
+            weekly_limit: 100,
+            weekly_used: 26,
+            weekly_remaining: 74,
+            weekly_reset_at: Some(weekly_reset),
+            has_weekly: true,
+            monthly_pct: None,
+            monthly_reset_at: None,
+            window_limit: 100,
+            window_used: 15,
+            window_remaining: 85,
+            window_reset_at: Some(rolling_reset),
+        };
+        let legacy_json = render(legacy.clone());
+        let monthly = KimiSnapshot {
+            has_weekly: false,
+            weekly_reset_at: None,
+            monthly_pct: Some(45),
+            monthly_reset_at: Some(monthly_reset),
+            window_reset_at: None,
+            ..legacy
+        };
+
+        for field in ["metrics", "sections"] {
+            let rows = legacy_json["entries"][0][field].as_array().unwrap();
+            let rolling = rows
+                .iter()
+                .find(|row| row["label"] == "Rolling window (5h)")
+                .unwrap();
+            assert_eq!(rolling["reset_at"], json!(rolling_reset));
+            assert_eq!(rolling["window_secs"], 18_000);
+            assert_eq!(rolling["elapsed_percent"], 60);
+            assert_eq!(
+                rolling["detail"],
+                "Resets in 2h 00m · 60% elapsed · 45pts under"
+            );
+            let weekly = rows
+                .iter()
+                .find(|row| row["label"] == "Weekly quota")
+                .unwrap();
+            assert_eq!(weekly["reset_at"], json!(weekly_reset));
+            assert_eq!(weekly["window_secs"], 604_800);
+            assert_eq!(weekly["elapsed_percent"], 42);
+            assert_eq!(
+                weekly["detail"],
+                "Resets in 4d 0h · 42% elapsed · 16pts under"
+            );
+
+            for (window_reset_at, detail) in [(None, "Resets in —"), (Some(now), "Resets in now")]
+            {
+                let monthly_json = render(KimiSnapshot {
+                    window_reset_at,
+                    ..monthly.clone()
+                });
+                let rows = monthly_json["entries"][0][field].as_array().unwrap();
+                let rolling = rows
+                    .iter()
+                    .find(|row| row["label"] == "Rolling window (5h)")
+                    .unwrap();
+                assert_eq!(rolling["reset_at"], json!(window_reset_at));
+                assert!(rolling.get("elapsed_percent").is_none());
+                assert_eq!(rolling["detail"], detail);
+                let monthly = rows.iter().find(|row| row["label"] == "Monthly").unwrap();
+                assert_eq!(monthly["reset_at"], json!(monthly_reset));
+                assert!(monthly.get("window_secs").is_none());
+                assert!(monthly.get("elapsed_percent").is_none());
+                assert_eq!(monthly["detail"], "Resets in 13d 0h");
+                assert!(!rows.iter().any(|row| row["label"] == "Weekly quota"));
+            }
+        }
+    }
+
+    #[test]
+    fn report_json_omits_pace_details_alongside_missing_elapsed_percent() {
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let render = |tab, snapshot| {
+            let state = TabState::Ready(Box::new(ReadyTab {
+                snapshot,
+                stale: false,
+                last_error: None,
+                fetched_at: None,
+                display: Default::default(),
+            }));
+            let mut entries = [entry_from_state(&tab, &state, now)];
+            annotate_usage(&mut entries, None, now);
+            serde_json::from_str::<serde_json::Value>(&render_json_for_primary(&entries, None))
+                .unwrap()
+        };
+
+        let ollama = VendorSnapshot::Ollama(crate::usage::OllamaSnapshot {
+            plan: "pro".into(),
+            session: Some(crate::usage::UsageWindow {
+                utilization_pct: 82,
+                resets_at: None,
+                window_duration: chrono::Duration::hours(5),
+            }),
+            weekly: Some(crate::usage::UsageWindow {
+                utilization_pct: 23,
+                resets_at: Some(now),
+                window_duration: chrono::Duration::days(7),
+            }),
+            monthly: None,
+            session_models: Vec::new(),
+            weekly_models: Vec::new(),
+            monthly_models: Vec::new(),
+            activity_cost: None,
+            activity_period: None,
+            credits: None,
+        });
+        let ollama_json = render(TabId::vendor(VendorId::Ollama), ollama);
+        for field in ["metrics", "sections"] {
+            let rows = ollama_json["entries"][0][field].as_array().unwrap();
+            let session = rows
+                .iter()
+                .find(|row| row["label"] == "Session (5h)")
+                .unwrap();
+            assert!(session.get("elapsed_percent").is_none());
+            assert_eq!(session["detail"], "Resets in —");
+            let weekly = rows.iter().find(|row| row["label"] == "Weekly").unwrap();
+            assert!(weekly.get("elapsed_percent").is_none());
+            assert_eq!(weekly["detail"], "Resets in now");
+        }
+
+        let cursor = VendorSnapshot::Cursor(CursorSnapshot {
+            plan: "Ultra".into(),
+            auto_pct: 70,
+            api_pct: 30,
+            total_pct: 50,
+            unlimited: false,
+            on_demand_enabled: false,
+            on_demand_used_cents: None,
+            on_demand_limit_cents: None,
+            reset_at: Some(now),
+            cycle_start: Some(now - chrono::Duration::days(31)),
+            credits: Vec::new(),
+        });
+        let cursor_json = render(TabId::vendor(VendorId::Cursor), cursor);
+        for field in ["metrics", "sections"] {
+            let rows = cursor_json["entries"][0][field].as_array().unwrap();
+            let auto_row = rows
+                .iter()
+                .find(|row| row["label"] == "Cursor Models")
+                .unwrap();
+            assert!(auto_row.get("elapsed_percent").is_none());
+            assert_eq!(auto_row["detail"], "Auto + Composer");
+        }
+
+        let grokbot = VendorSnapshot::Grokbot(crate::usage::GrokbotSnapshot {
+            plan: "Grok Bot Plan".into(),
+            billed_by: None,
+            has_included_allowance: true,
+            weekly_pct: 42,
+            has_available_usage: true,
+            on_demand_enabled: false,
+            period_start: Some(now - chrono::Duration::days(7)),
+            reset_at: Some(now),
+            window: Some(chrono::Duration::days(7)),
+        });
+        let grokbot_json = render(TabId::vendor(VendorId::Grokbot), grokbot);
+        for field in ["metrics", "sections"] {
+            let rows = grokbot_json["entries"][0][field].as_array().unwrap();
+            let weekly = rows.iter().find(|row| row["label"] == "Weekly").unwrap();
+            assert!(weekly.get("elapsed_percent").is_none());
+            assert_eq!(weekly["detail"], "Resets in now");
+        }
     }
 
     #[test]
