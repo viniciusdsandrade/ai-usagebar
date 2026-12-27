@@ -533,7 +533,9 @@ impl ReportSection {
 /// print.
 pub async fn collect_json() -> std::result::Result<String, String> {
     let (entries, primary, overview) = collect_entries().await?;
-    Ok(render_json_document(&entries, primary, overview.as_deref()))
+    Ok(render_snapshot(entries, Utc::now(), |rows| {
+        render_json_document(rows, primary, overview.as_deref())
+    }))
 }
 
 /// Snapshot only one provider, optionally narrowed to one named account.
@@ -597,11 +599,10 @@ async fn collect_filtered_json_with(
             .map(|vendor| vendor.slug())
             .collect::<Vec<_>>()
     });
-    Ok(render_json_document(
-        &entries,
-        config.ui.primary.map(|vendor| vendor.slug()),
-        overview.as_deref(),
-    ))
+    let primary = config.ui.primary.map(|vendor| vendor.slug());
+    Ok(render_snapshot(entries, Utc::now(), |rows| {
+        render_json_document(rows, primary, overview.as_deref())
+    }))
 }
 
 /// The provider a filter names `tab` by: its report id up to any
@@ -636,7 +637,7 @@ pub async fn collect_entry_json(entry_id: &str) -> std::result::Result<String, S
     };
     let targets = entry_report_targets(&config, &tabs, &accounts, entry_id)?;
     let entries = collect_report_targets_for(&client, &config, &targets, Freshness::Cached).await;
-    Ok(render_json_entries(&entries))
+    Ok(render_snapshot(entries, Utc::now(), render_json_entries))
 }
 
 /// The tabs whose report entry would carry `entry_id` — at most one, since
@@ -1490,6 +1491,17 @@ fn resolve_primary(primary: Option<&str>, entries: &[Entry]) -> Option<String> {
     })
 }
 
+/// In-process reports share the CLI's pace calculation, but only an explicit
+/// `usage --json --trend` may sample the local history.
+fn render_snapshot(
+    mut entries: Vec<Entry>,
+    now: DateTime<Utc>,
+    render: impl FnOnce(&[Entry]) -> String,
+) -> String {
+    annotate_usage(&mut entries, None, now);
+    render(&entries)
+}
+
 #[cfg(test)]
 fn render_json_for_primary(entries: &[Entry], primary: Option<&str>) -> String {
     render_json_document(entries, primary, None)
@@ -1644,6 +1656,13 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
             // newer producers keep the documented tolerant JSON contract.
             if let Some(brand) = &entry.brand {
                 row["brand"] = json!(brand);
+                // Follows the brand, so a `[[custom]]` provider that borrowed
+                // a built-in's mark also borrows its color.
+                if let Some(color) = crate::vendor::VendorId::from_slug(brand)
+                    .and_then(crate::vendor::VendorId::brand_color)
+                {
+                    row["brand_color"] = json!(color);
+                }
             }
             if let Some(activity) = &entry.activity {
                 row["activity"] = json!({
@@ -2531,6 +2550,44 @@ mod tests {
         assert_eq!(value["entries"][0]["short_name"], "cur");
         assert_eq!(value["entries"][0]["icon"], VendorId::Cursor.bar_icon());
         assert_eq!(value["entries"][0]["brand"], VendorId::Cursor.slug());
+        // Cursor's mark is black or white by design: no color to tint it with.
+        assert!(value["entries"][0].get("brand_color").is_none());
+    }
+
+    /// The brand color travels with the brand, so every Claude account, and a
+    /// `[[custom]]` provider that borrowed Claude's mark, is tinted alike.
+    #[test]
+    fn brand_color_follows_the_brand_of_each_entry() {
+        let now = Utc::now();
+        let failed = TabState::error("not signed in");
+        let account = entry_from_state(&TabId::account("work"), &failed, now);
+
+        let spec = crate::config::CustomProviderConfig {
+            brand: Some("anthropic".into()),
+            ..custom_spec("relay", true)
+        };
+        let config = Config {
+            custom: vec![spec],
+            ..Default::default()
+        };
+        let borrowed =
+            entry_from_state_with_config(&config, &TabId::custom(&config.custom[0]), &failed, now);
+        let plain = entry_from_state_with_config(
+            &config,
+            &TabId::custom(&crate::config::CustomProviderConfig {
+                brand: None,
+                ..custom_spec("plain", true)
+            }),
+            &failed,
+            now,
+        );
+
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json_for_primary(&[account, borrowed, plain], None))
+                .unwrap();
+        assert_eq!(value["entries"][0]["brand_color"], "#d97757");
+        assert_eq!(value["entries"][1]["brand_color"], "#d97757");
+        assert!(value["entries"][2].get("brand_color").is_none());
     }
 
     #[test]
@@ -3267,6 +3324,7 @@ mod tests {
                 session: None,
                 weekly: None,
                 code_review: None,
+                individual_limit: None,
                 additional_limits: Vec::new(),
                 unavailable_models: Vec::new(),
                 credits: None,
@@ -3314,6 +3372,7 @@ mod tests {
                     session: None,
                     weekly: None,
                     code_review: None,
+                    individual_limit: None,
                     additional_limits: Vec::new(),
                     unavailable_models: Vec::new(),
                     credits: None,
@@ -4918,6 +4977,26 @@ mod tests {
         );
         claude.fetched_at = Some(now);
         (vec![claude], now)
+    }
+
+    #[test]
+    fn in_process_reports_include_pace_without_sampling_trends() {
+        let (entries, now) = priorities_fixture();
+        let full = render_snapshot(entries, now, |rows| {
+            render_json_document(rows, Some("anthropic"), None)
+        });
+        let single = render_snapshot(priorities_fixture().0, now, render_json_entries);
+        for report in [full, single] {
+            let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+            for field in ["metrics", "sections"] {
+                let row = &doc["entries"][0][field][0];
+                // 20% used four days into a seven-day window.
+                assert_eq!(row["elapsed_percent"], 57);
+                assert_eq!(row["projected_percent"], 35);
+                assert!(row.get("spark").is_none());
+                assert!(row.get("spark_points").is_none());
+            }
+        }
     }
 
     #[tokio::test]
