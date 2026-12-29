@@ -1,5 +1,60 @@
 ## [Unreleased]
 
+## [1.64.0] — 2026-12-27
+
+### Added
+
+- **Straight-line pace projection (`runs_out_at`) and Omarchy pace forecast.**
+  `pacing::project` computes a straight-line projection across any timed quota
+  window after the first fifteenth has elapsed, emitting an optional
+  `runs_out_at` UTC timestamp in `usage --json` when usage is on pace to hit
+  100% before reset. The Omarchy Quattro plugin now displays the live forecast
+  beneath each timed meter (`On pace to run out in …` when running out early,
+  or `On pace for … at reset`), elevates low- and mid-band color-coded meters
+  when projected to run out, and adds a **Show pace forecast**
+  (`paceProjection`, default `true`) toggle under Settings → Display in all 5
+  supported locales (#828).
+
+### Fixed
+
+- **Tray self-update: roll back and stay running if the updated executable fails to start.**
+  When relaunching the newly swapped tray fails (for example under Windows
+  Smart App Control or antivirus blocks), the tray now restores the `.old`
+  binaries, removes any newly added files, stays running instead of exiting
+  silently, and surfaces the error in the update banner with **Try Again**
+  (#822).
+- **Antigravity: include elapsed and point pacing in panel and report details.**
+  `antigravity_sections` now enables pacing on active timed windows (matching
+  Claude, Codex, Grok Bot, and other timed providers) while leaving unstarted
+  windows without a reset unchanged (#828).
+- **macOS: a named Claude account pointing at `~/.claude/.credentials.json` reads the live default Keychain item.**
+  Hand-configured accounts using the default Claude config directory without a
+  `CLAUDE_CONFIG_DIR`-scoped Keychain item now route through the unhashed
+  default Keychain entry when active instead of getting stuck on a stale shadow
+  file, while explicit per-account identity markers still take precedence over
+  config order (#830).
+- **Custom providers: a metric with `resets_at` now shows when it resets.** The
+  TUI, plain `ai-usagebar usage` and the Linux Mint tray printed only the
+  amounts, such as `997 of 1000`. They now print
+  `Resets in 1d 5h · 997 of 1000`, like the built-in providers (#823).
+- **`account add <label> --codex` refuses to open an isolated login while that account is active.**
+  Re-running `ai-usagebar account add <label> --codex` for the account currently
+  in `~/.codex/auth.json` now exits with an error instead of spawning
+  `CODEX_HOME=~/.codex-<label> codex login` and creating a second live copy of
+  its rotating credential, matching Claude's `account add` guard (#824, #825).
+- **macOS: `ai-usagebar vendors` and the tray provider catalog detect Keychain-only `cursor-agent` logins.**
+  `catalog::statuses` now checks for `cursor-agent`'s macOS login Keychain item
+  (attribute-only, without decrypting the secret) when neither Cursor IDE's
+  `state.vscdb` nor `~/.cursor/auth.json` exists and `[cursor] agent_auth_path`
+  is unset, so headless `cursor-agent` logins report `configured: true`
+  (#826, #827).
+- Unstarring the last metric in the tray popover no longer restores the default
+  menu-bar bars and tray tooltip metrics; explicit empty star lists are now sent
+  to the host instead of an empty map (#831, #832).
+- An exhausted quota row (100% used) in the tray popover no longer shows
+  `Estimating…` during the pace warm-up window when Always show pace is
+  enabled (#833, #834).
+
 ## [1.63.0] — 2026-12-25
 
 ### Added
@@ -6412,7 +6467,8 @@ vendors. Highlights:
 - Live API smoke test suite (`make smoke`) that exercises the real
   undocumented endpoints to detect schema drift before users do.
 
-[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.63.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.64.0...HEAD
+[1.64.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.63.0...v1.64.0
 [1.63.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.62.0...v1.63.0
 [1.62.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.61.0...v1.62.0
 [1.61.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.60.0...v1.61.0

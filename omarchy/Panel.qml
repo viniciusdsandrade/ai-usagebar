@@ -160,6 +160,7 @@ Panel {
   readonly property bool colorCodeUsage: Model.booleanSetting(setting("colorCodeUsage", false), false)
   readonly property bool brandColors: Model.booleanSetting(setting("brandColors", false), false)
   readonly property bool paceMarker: Model.booleanSetting(setting("paceMarker", true), true)
+  readonly property bool paceProjection: Model.booleanSetting(setting("paceProjection", true), true)
   readonly property string uiLocaleSetting: String(setting("uiLocale", "auto") || "auto")
   // Bind Qt.locale so Auto tracks the shell language without a restart.
   readonly property string uiLocale: I18n.resolveLocale(uiLocaleSetting, Qt.locale().name)
@@ -447,6 +448,12 @@ Panel {
     var next = enabled === true
     if (next === paceMarker) return
     persistWidgetSettings({ paceMarker: next })
+  }
+
+  function setPaceProjection(enabled) {
+    var next = enabled === true
+    if (next === paceProjection) return
+    persistWidgetSettings({ paceProjection: next })
   }
 
   function setBarWindow(value) {
@@ -1481,6 +1488,7 @@ Panel {
             colorCodeUsage: root.colorCodeUsage
             brandColors: root.brandColors
             paceMarker: root.paceMarker
+            paceProjection: root.paceProjection
             uiLocale: root.uiLocale
             uiLocaleSetting: root.uiLocaleSetting
             barWindow: root.barWindow
@@ -1497,6 +1505,7 @@ Panel {
             onColorCodeUsageRequested: function(enabled) { root.setColorCodeUsage(enabled) }
             onBrandColorsRequested: function(enabled) { root.setBrandColors(enabled) }
             onPaceMarkerRequested: function(enabled) { root.setPaceMarker(enabled) }
+            onPaceProjectionRequested: function(enabled) { root.setPaceProjection(enabled) }
             onUiLocaleRequested: function(value) { root.setUiLocale(value) }
             onBarWindowRequested: function(value) { root.setBarWindow(value) }
             onShowAsRequested: function(value) { root.setShowAs(value) }
@@ -1815,13 +1824,22 @@ Panel {
     readonly property bool grouped: row ? String(row.group || "") !== "" : false
     readonly property string severity: !grouped && row ? String(row.severity || "") : ""
     readonly property color ragColor: root.severityColorOf(metricRow.severity)
+    readonly property bool paceElevated: root.colorCodeUsage && metricRow.paceRunsOut
+      && (metricRow.severity === "low" || metricRow.severity === "mid")
+    readonly property color effectiveRagColor: paceElevated ? root.themeOrange : metricRow.ragColor
     readonly property color labelColor: grouped ? root.dim : root.foreground
-    readonly property color valueColor: grouped ? metricRow.labelColor : metricRow.ragColor
+    readonly property color valueColor: grouped ? metricRow.labelColor : metricRow.effectiveRagColor
     readonly property color fillColor: grouped
       ? root.alpha(root.foreground, 0.38)
-      : metricRow.ragColor
+      : metricRow.effectiveRagColor
     readonly property int indent: grouped ? Style.space(10) : 0
     readonly property string detailText: I18n.displayDetail(root.uiLocale, Model.metricDetail(row))
+    readonly property var paceProjectionData: root.paceProjection && !(root.entry && root.entry.stale)
+      ? Model.usageProjection(row, root.nowMs) : null
+    readonly property bool paceRunsOut: paceProjectionData ? paceProjectionData.runsOut === true : false
+    readonly property string paceText: paceProjectionData
+      ? I18n.formatPaceProjection(paceProjectionData, root.nowMs, root.uiLocale, Model.metricShowAs(row, root.showAs))
+      : ""
     readonly property string resetText: row ? I18n.formatReset(row.reset_at, root.nowMs, root.uiLocale, row.regen) : ""
     readonly property int shownPercent: row ? Model.shownPercent(row.percent, Model.metricShowAs(row, root.showAs)) : 0
     readonly property var valueView: Model.metricValueView(row, root.showAs)
@@ -1952,6 +1970,18 @@ Panel {
       text: metricRow.detailText
       textFormat: Text.PlainText
       color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Text {
+      visible: text !== ""
+      width: parent.width
+      leftPadding: metricRow.indent
+      text: metricRow.paceText
+      textFormat: Text.PlainText
+      color: root.colorCodeUsage && metricRow.paceRunsOut ? root.themeOrange : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
